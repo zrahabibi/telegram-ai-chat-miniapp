@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import List, Optional
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models.base import utc_now
+from app.models.message import Message, MessageRole, MessageStatus
+
+
+class MessageRepository:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def list_for_conversation(self, conversation_id: int) -> List[Message]:
+        stmt = (
+            select(Message)
+            .where(Message.conversation_id == conversation_id)
+            .order_by(Message.id.asc())
+        )
+        return list(self.db.execute(stmt).scalars().all())
+
+    def get_by_id(self, message_id: int, conversation_id: int) -> Optional[Message]:
+        stmt = select(Message).where(
+            Message.id == message_id,
+            Message.conversation_id == conversation_id,
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_active_generation(self, conversation_id: int) -> Optional[Message]:
+        stmt = select(Message).where(
+            Message.conversation_id == conversation_id,
+            Message.status.in_(MessageStatus.ACTIVE_STATUSES),
+        )
+        return self.db.execute(stmt).scalars().first()
+
+    def create_user_message(self, conversation_id: int, content: str) -> Message:
+        now = utc_now()
+        msg = Message(
+            conversation_id=conversation_id,
+            role=MessageRole.USER,
+            content=content,
+            status=MessageStatus.COMPLETED,
+            attempt_count=0,
+            created_at=now,
+            updated_at=now,
+        )
+        self.db.add(msg)
+        self.db.flush()
+        return msg
+
+    def create_assistant_message(
+        self,
+        conversation_id: int,
+        reply_to_message_id: int,
+        thinking_level: str,
+        status: str = MessageStatus.PROCESSING,
+    ) -> Message:
+        now = utc_now()
+        msg = Message(
+            conversation_id=conversation_id,
+            role=MessageRole.ASSISTANT,
+            content="",
+            status=status,
+            error_message=None,
+            reply_to_message_id=reply_to_message_id,
+            attempt_count=1,
+            thinking_level_used=thinking_level,
+            processing_started_at=now if status == MessageStatus.PROCESSING else None,
+            created_at=now,
+            updated_at=now,
+        )
+        self.db.add(msg)
+        self.db.flush()
+        return msg
+
+    def recover_stale_messages(
+        self,
+        stale_timeout_seconds: int,
+        conversation_id: Optional[int] = None,
+        mark_all_inflight: bool = False,
+        reason: Optional[str] = None,
+    ) -> int:
+        now = utc_now()
+        stmt = select(Message).where(Message.status.in_(MessageStatus.ACTIVE_STATUSES))
+        if conversation_id is not None:
+            stmt = stmt.where(Message.conversation_id == conversation_id)
+
+        if not mark_all_inflight:
+            cutoff: datetime = now - timedelta(seconds=stale_timeout_seconds)
+            stmt = stmt.where(
+                (Message.processing_started_at <= cutoff)
+                | (
+                    Message.processing_started_at.is_(None)
+                    & (Message.updated_at <= cutoff)
+                )
+            )
+
+        stale_messages = list(self.db.execute(stmt).scalars().all())
+        if not stale_messages:
+            return 0
+
+        error_text = reason or (
+            "Generation was interrupted because the server restarted. Please retry."
+            if mark_all_inflight
+            else "Response generation timed out. Please retry."
+        )
+        for msg in stale_messages:
+            msg.status = MessageStatus.FAILED
+            msg.error_message = error_text
+            msg.processing_started_at = None
+            msg.updated_at = now
+
+        self.db.flush()
+        return len(stale_messages)

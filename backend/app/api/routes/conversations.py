@@ -1,0 +1,93 @@
+from typing import List
+
+from fastapi import APIRouter, Depends, status
+
+from app.api.deps import enforce_rate_limit, get_chat_service, get_current_user
+from app.models.user import User
+from app.schemas.conversation import (
+    ConversationDetailResponse,
+    ConversationSummaryResponse,
+    MessageSubmissionResponse,
+    UpdateThinkingLevelRequest,
+    UpdateThinkingLevelResponse,
+)
+from app.schemas.message import CreateConversationAndMessageRequest, MessageResponse
+from app.services.chat_service import ChatService
+
+router = APIRouter(prefix="/conversations", tags=["conversations"])
+
+
+def _to_summary(conv, has_active: bool) -> ConversationSummaryResponse:
+    return ConversationSummaryResponse(
+        id=conv.id,
+        title=conv.title,
+        thinking_level=conv.thinking_level,
+        has_active_generation=has_active,
+        created_at=conv.created_at,
+        updated_at=conv.updated_at,
+    )
+
+
+@router.get("", response_model=List[ConversationSummaryResponse])
+def list_conversations(
+    current_user: User = Depends(get_current_user),
+    chat_service: ChatService = Depends(get_chat_service),
+) -> List[ConversationSummaryResponse]:
+    items = chat_service.list_conversations(current_user)
+    return [_to_summary(conv, has_active) for conv, has_active in items]
+
+
+@router.post(
+    "",
+    response_model=MessageSubmissionResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def create_conversation_with_first_message(
+    payload: CreateConversationAndMessageRequest,
+    current_user: User = Depends(enforce_rate_limit),
+    chat_service: ChatService = Depends(get_chat_service),
+) -> MessageSubmissionResponse:
+    conv, user_msg, assistant_msg = chat_service.create_conversation_and_send(
+        user=current_user,
+        content=payload.content,
+        thinking_level=payload.thinking_level,
+    )
+    return MessageSubmissionResponse(
+        conversation=_to_summary(conv, has_active=True),
+        user_message=MessageResponse.model_validate(user_msg),
+        assistant_message=MessageResponse.model_validate(assistant_msg),
+    )
+
+
+@router.get("/{conversation_id}", response_model=ConversationDetailResponse)
+def get_conversation(
+    conversation_id: int,
+    current_user: User = Depends(get_current_user),
+    chat_service: ChatService = Depends(get_chat_service),
+) -> ConversationDetailResponse:
+    conv, messages, has_active = chat_service.get_conversation_detail(
+        user=current_user,
+        conversation_id=conversation_id,
+    )
+    return ConversationDetailResponse(
+        conversation=_to_summary(conv, has_active=has_active),
+        messages=[MessageResponse.model_validate(m) for m in messages],
+    )
+
+
+@router.patch("/{conversation_id}/thinking-level", response_model=UpdateThinkingLevelResponse)
+def update_conversation_thinking_level(
+    conversation_id: int,
+    payload: UpdateThinkingLevelRequest,
+    current_user: User = Depends(get_current_user),
+    chat_service: ChatService = Depends(get_chat_service),
+) -> UpdateThinkingLevelResponse:
+    conv, has_active = chat_service.update_conversation_thinking_level(
+        user=current_user,
+        conversation_id=conversation_id,
+        thinking_level=payload.thinking_level,
+    )
+    return UpdateThinkingLevelResponse(
+        conversation=_to_summary(conv, has_active=has_active),
+        default_thinking_level=current_user.default_thinking_level,
+    )
