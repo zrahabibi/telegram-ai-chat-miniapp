@@ -1,7 +1,8 @@
 """
-Minimal Telegram Bot launcher for the AI Chat Mini App.
+Minimal Telegram Bot launcher for the Nexo AI Chat Mini App.
 Configures the bot's Menu Button to launch the Mini App and responds to /start
-with a Web App button. Reads configuration from ../backend/.env or environment variables.
+with a Persian welcome message and an inline Web App launch button.
+Reads configuration from ../backend/.env or environment variables.
 """
 from __future__ import annotations
 
@@ -9,6 +10,7 @@ import asyncio
 import logging
 import os
 from pathlib import Path
+from typing import Any
 
 import httpx
 from dotenv import load_dotenv
@@ -22,6 +24,14 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
+
+MENU_BUTTON_TEXT = "Open AI Chat"
+START_BUTTON_TEXT = "OpenAI Chat"
+WELCOME_MESSAGE = (
+    "سلام! به Nexo AI خوش آمدید 👋\n"
+    "به دستیار هوشمند ما خوش آمدید.\n"
+    "برای شروع گفتگو با هوش مصنوعی، روی دکمه زیر کلیک کنید."
+)
 
 
 def load_config() -> tuple[str, str]:
@@ -37,21 +47,57 @@ def load_config() -> tuple[str, str]:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is missing. Configure it in backend/.env.")
     if not webapp_url or not webapp_url.startswith("https://"):
         raise RuntimeError(
-            "TELEGRAM_WEBAPP_URL must be a valid HTTPS URL (e.g. from cloudflared or ngrok)."
+            "TELEGRAM_WEBAPP_URL must be a valid HTTPS URL "
+            "(e.g. https://telegram-ai-chat-miniapp-1.onrender.com)."
         )
     return bot_token, webapp_url
+
+
+def is_start_command(text: str) -> bool:
+    """Return True when text is a /start command (optionally with @botusername or payload)."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    first_token = cleaned.split(maxsplit=1)[0]
+    base_command = first_token.split("@", maxsplit=1)[0].lower()
+    return base_command == "/start"
+
+
+def build_menu_button_payload(webapp_url: str) -> dict[str, Any]:
+    if not webapp_url or not webapp_url.startswith("https://"):
+        raise ValueError("Mini App URL must be a valid HTTPS URL.")
+    return {
+        "menu_button": {
+            "type": "web_app",
+            "text": MENU_BUTTON_TEXT,
+            "web_app": {"url": webapp_url},
+        }
+    }
+
+
+def build_start_message_payload(chat_id: int, webapp_url: str) -> dict[str, Any]:
+    if not webapp_url or not webapp_url.startswith("https://"):
+        raise ValueError("Mini App URL must be a valid HTTPS URL.")
+    return {
+        "chat_id": chat_id,
+        "text": WELCOME_MESSAGE,
+        "reply_markup": {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": START_BUTTON_TEXT,
+                        "web_app": {"url": webapp_url},
+                    }
+                ]
+            ]
+        },
+    }
 
 
 async def configure_menu_button(client: httpx.AsyncClient, api_base: str, webapp_url: str) -> None:
     resp = await client.post(
         f"{api_base}/setChatMenuButton",
-        json={
-            "menu_button": {
-                "type": "web_app",
-                "text": "Open AI Chat",
-                "web_app": {"url": webapp_url},
-            }
-        },
+        json=build_menu_button_payload(webapp_url),
     )
     if resp.status_code >= 400:
         raise RuntimeError(f"Failed to set menu button (HTTP {resp.status_code}).")
@@ -69,26 +115,39 @@ async def send_start_message(
 ) -> None:
     resp = await client.post(
         f"{api_base}/sendMessage",
-        json={
-            "chat_id": chat_id,
-            "text": (
-                "Welcome to AI Chat!\n\n"
-                "Tap the button below to open the Mini App and start chatting."
-            ),
-            "reply_markup": {
-                "inline_keyboard": [
-                    [
-                        {
-                            "text": "Open AI Chat",
-                            "web_app": {"url": webapp_url},
-                        }
-                    ]
-                ]
-            },
-        },
+        json=build_start_message_payload(chat_id, webapp_url),
     )
     if resp.status_code >= 400:
         raise RuntimeError(f"Failed to send start message (HTTP {resp.status_code}).")
+    data = resp.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"Failed to send start message: {data.get('description', 'unknown error')}")
+
+
+async def handle_update(
+    client: httpx.AsyncClient,
+    api_base: str,
+    update: dict[str, Any],
+    webapp_url: str,
+) -> bool:
+    """
+    Process a single Telegram update.
+    Returns True if a /start welcome message was sent, False otherwise.
+    """
+    message = update.get("message") or {}
+    text = (message.get("text") or "").strip()
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+    chat_type = chat.get("type")
+
+    if not chat_id or not is_start_command(text):
+        return False
+    # Inline web_app buttons are only supported by Telegram in private chats
+    if chat_type is not None and chat_type != "private":
+        return False
+
+    await send_start_message(client, api_base, chat_id, webapp_url)
+    return True
 
 
 async def run_polling() -> None:
@@ -111,11 +170,14 @@ async def run_polling() -> None:
                 payload = resp.json()
                 for update in payload.get("result", []):
                     offset = update["update_id"] + 1
-                    message = update.get("message") or {}
-                    text = (message.get("text") or "").strip()
-                    chat_id = (message.get("chat") or {}).get("id")
-                    if chat_id and text.startswith("/start"):
-                        await send_start_message(client, api_base, chat_id, webapp_url)
+                    try:
+                        await handle_update(client, api_base, update, webapp_url)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to handle update_id=%s (%s).",
+                            update.get("update_id"),
+                            type(exc).__name__,
+                        )
             except asyncio.CancelledError:
                 break
             except Exception as exc:
