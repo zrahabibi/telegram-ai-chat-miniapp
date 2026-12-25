@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.base import utc_now
+from app.models.conversation import Conversation
 from app.models.message import Message, MessageRole, MessageStatus
 
 
@@ -80,13 +81,22 @@ class MessageRepository:
         self,
         stale_timeout_seconds: int,
         conversation_id: Optional[int] = None,
+        user_id: Optional[int] = None,
         mark_all_inflight: bool = False,
         reason: Optional[str] = None,
     ) -> int:
+        if not mark_all_inflight and conversation_id is None and user_id is None:
+            raise ValueError(
+                "recover_stale_messages requires conversation_id or user_id unless mark_all_inflight=True."
+            )
+
         now = utc_now()
         stmt = select(Message).where(Message.status.in_(MessageStatus.ACTIVE_STATUSES))
         if conversation_id is not None:
             stmt = stmt.where(Message.conversation_id == conversation_id)
+        if user_id is not None:
+            user_conv_ids = select(Conversation.id).where(Conversation.user_id == user_id)
+            stmt = stmt.where(Message.conversation_id.in_(user_conv_ids))
 
         if not mark_all_inflight:
             cutoff: datetime = now - timedelta(seconds=stale_timeout_seconds)

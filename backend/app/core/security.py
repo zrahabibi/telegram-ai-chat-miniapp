@@ -81,7 +81,11 @@ def validate_telegram_init_data(
         digestmod=hashlib.sha256,
     ).hexdigest()
 
-    if not hmac.compare_digest(expected_hash, received_hash.lower()):
+    # Compare as bytes so non-ASCII input (e.g. Persian text or emojis) never raises TypeError
+    if not hmac.compare_digest(
+        expected_hash.encode("ascii"),
+        received_hash.lower().encode("utf-8"),
+    ):
         raise AuthValidationError("Invalid Telegram initData signature.")
 
     user_raw = data_map.get("user")
@@ -170,7 +174,11 @@ def decode_access_token(
         raise AuthValidationError("Malformed access token.")
 
     header_b64, payload_b64, signature_b64 = parts
-    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    try:
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise AuthValidationError("Malformed access token.") from exc
+
     expected_sig = hmac.new(
         key=secret_key.encode("utf-8"),
         msg=signing_input,
@@ -178,7 +186,11 @@ def decode_access_token(
     ).digest()
     expected_sig_b64 = _b64url_encode(expected_sig)
 
-    if not hmac.compare_digest(expected_sig_b64, signature_b64):
+    # Compare as bytes so non-ASCII input (e.g. Persian text or emojis) never raises TypeError
+    if not hmac.compare_digest(
+        expected_sig_b64.encode("ascii"),
+        signature_b64.encode("utf-8"),
+    ):
         raise AuthValidationError("Invalid access token signature.")
 
     try:

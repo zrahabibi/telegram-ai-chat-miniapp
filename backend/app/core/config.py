@@ -1,7 +1,19 @@
 from functools import lru_cache
 from typing import List
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_DEV_SECRET_KEY = "dev-insecure-change-me-in-production-min-32-bytes"
+MIN_PRODUCTION_SECRET_KEY_LENGTH = 32
+_INSECURE_SECRET_MARKERS = (
+    "replace-with",
+    "change-me",
+    "changeme",
+    "dev-insecure",
+    "your-secret",
+    "placeholder",
+)
 
 
 class Settings(BaseSettings):
@@ -15,7 +27,7 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"
     DEBUG: bool = False
 
-    SECRET_KEY: str = "dev-insecure-change-me-in-production-min-32-bytes"
+    SECRET_KEY: str = DEFAULT_DEV_SECRET_KEY
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
 
     TELEGRAM_BOT_TOKEN: str = ""
@@ -40,6 +52,26 @@ class Settings(BaseSettings):
     MAX_CONTEXT_CHARS: int = 24000
     GENERATION_STALE_TIMEOUT_SECONDS: int = 180
     RATE_LIMIT_REQUESTS_PER_MINUTE: int = 30
+
+    @model_validator(mode="after")
+    def validate_production_security(self) -> "Settings":
+        env = (self.APP_ENV or "").strip().lower()
+        if env in ("production", "prod"):
+            secret = (self.SECRET_KEY or "").strip()
+            lowered = secret.lower()
+            if (
+                not secret
+                or secret == DEFAULT_DEV_SECRET_KEY
+                or len(secret) < MIN_PRODUCTION_SECRET_KEY_LENGTH
+                or len(set(secret)) < 8
+                or any(marker in lowered for marker in _INSECURE_SECRET_MARKERS)
+            ):
+                raise ValueError(
+                    "SECRET_KEY must be set to a strong random value (at least 32 characters) "
+                    "when APP_ENV is production. Generate one with: "
+                    'python -c "import secrets; print(secrets.token_urlsafe(48))"'
+                )
+        return self
 
     @property
     def is_tidb_enabled(self) -> bool:

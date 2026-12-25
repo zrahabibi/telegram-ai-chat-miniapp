@@ -17,6 +17,10 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s [bot] %(message)s",
 )
+# Prevent httpx/httpcore INFO logs from printing full Telegram Bot API URLs containing TELEGRAM_BOT_TOKEN
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 logger = logging.getLogger(__name__)
 
 
@@ -49,10 +53,11 @@ async def configure_menu_button(client: httpx.AsyncClient, api_base: str, webapp
             }
         },
     )
-    resp.raise_for_status()
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Failed to set menu button (HTTP {resp.status_code}).")
     data = resp.json()
     if not data.get("ok"):
-        raise RuntimeError(f"Failed to set menu button: {data}")
+        raise RuntimeError(f"Failed to set menu button: {data.get('description', 'unknown error')}")
     logger.info("Configured Telegram menu button -> %s", webapp_url)
 
 
@@ -82,7 +87,8 @@ async def send_start_message(
             },
         },
     )
-    resp.raise_for_status()
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Failed to send start message (HTTP {resp.status_code}).")
 
 
 async def run_polling() -> None:
@@ -100,7 +106,8 @@ async def run_polling() -> None:
                     f"{api_base}/getUpdates",
                     params={"timeout": 25, "offset": offset, "allowed_updates": '["message"]'},
                 )
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Telegram getUpdates failed (HTTP {resp.status_code}).")
                 payload = resp.json()
                 for update in payload.get("result", []):
                     offset = update["update_id"] + 1

@@ -66,8 +66,11 @@ class ChatService:
             ) from exc
 
     def list_conversations(self, user: User) -> List[Tuple[Conversation, bool]]:
-        # Recover stale tasks before listing so sidebar badges reflect real state
-        recovered = self.msg_repo.recover_stale_messages(self.stale_timeout_seconds)
+        # Recover stale tasks strictly within this user's own conversations
+        recovered = self.msg_repo.recover_stale_messages(
+            self.stale_timeout_seconds,
+            user_id=user.id,
+        )
         if recovered:
             self.db.commit()
 
@@ -88,7 +91,9 @@ class ChatService:
             )
 
         recovered = self.msg_repo.recover_stale_messages(
-            self.stale_timeout_seconds, conversation_id=conv.id
+            self.stale_timeout_seconds,
+            conversation_id=conv.id,
+            user_id=user.id,
         )
         if recovered:
             self.db.commit()
@@ -181,7 +186,9 @@ class ChatService:
 
         # Recover any stale in-flight message before checking concurrency lock
         self.msg_repo.recover_stale_messages(
-            self.stale_timeout_seconds, conversation_id=conv.id
+            self.stale_timeout_seconds,
+            conversation_id=conv.id,
+            user_id=user.id,
         )
 
         active = self.msg_repo.get_active_generation(conv.id)
@@ -226,7 +233,9 @@ class ChatService:
             )
 
         recovered = self.msg_repo.recover_stale_messages(
-            self.stale_timeout_seconds, conversation_id=conv.id
+            self.stale_timeout_seconds,
+            conversation_id=conv.id,
+            user_id=user.id,
         )
         if recovered:
             self.db.commit()
@@ -253,7 +262,9 @@ class ChatService:
             )
 
         self.msg_repo.recover_stale_messages(
-            self.stale_timeout_seconds, conversation_id=conv.id
+            self.stale_timeout_seconds,
+            conversation_id=conv.id,
+            user_id=user.id,
         )
 
         msg = self.msg_repo.get_by_id(message_id, conv.id)
