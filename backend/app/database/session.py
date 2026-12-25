@@ -143,6 +143,8 @@ def build_engine_options(
     is_tidb: bool = False,
     ssl_ca: Optional[str] = None,
     use_null_pool: bool = False,
+    read_timeout: int = 15,
+    write_timeout: int = 15,
 ) -> tuple[str, dict[str, Any]]:
     """Compute the normalized database URL and SQLAlchemy create_engine keyword arguments."""
     normalized_url, url_ssl_ca = prepare_database_url(database_url, is_tidb=is_tidb)
@@ -156,6 +158,8 @@ def build_engine_options(
         effective_ca = (ssl_ca or "").strip() or url_ssl_ca
         connect_args["ssl"] = build_tidb_ssl_context(effective_ca)
         connect_args["connect_timeout"] = 10
+        connect_args["read_timeout"] = max(1, int(read_timeout))
+        connect_args["write_timeout"] = max(1, int(write_timeout))
         if use_null_pool:
             engine_kwargs["poolclass"] = NullPool
         else:
@@ -181,12 +185,16 @@ def create_db_engine(
     is_tidb: bool = False,
     ssl_ca: Optional[str] = None,
     use_null_pool: bool = False,
+    read_timeout: int = 15,
+    write_timeout: int = 15,
 ):
     normalized_url, engine_kwargs = build_engine_options(
         database_url=database_url,
         is_tidb=is_tidb,
         ssl_ca=ssl_ca,
         use_null_pool=use_null_pool,
+        read_timeout=read_timeout,
+        write_timeout=write_timeout,
     )
     return create_engine(normalized_url, **engine_kwargs)
 
@@ -196,6 +204,8 @@ engine = create_db_engine(
     database_url=settings.active_database_url,
     is_tidb=settings.is_tidb_enabled,
     ssl_ca=settings.TIDB_SSL_CA,
+    read_timeout=settings.DB_READ_TIMEOUT_SECONDS,
+    write_timeout=settings.DB_WRITE_TIMEOUT_SECONDS,
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 

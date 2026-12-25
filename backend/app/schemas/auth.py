@@ -20,7 +20,6 @@ class UserProfileResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    telegram_id: int
     username: Optional[str] = None
     first_name: Optional[str] = None
     default_thinking_level: ThinkingLevel

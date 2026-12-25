@@ -51,13 +51,14 @@ def authenticate_telegram(
         ) from exc
 
     repo = UserRepository(db)
-    user = repo.upsert_telegram_user(
+    user, changed = repo.upsert_telegram_user_if_changed(
         telegram_id=tg_user.telegram_id,
         username=tg_user.username,
         first_name=tg_user.first_name,
     )
-    db.commit()
-    db.refresh(user)
+    if changed:
+        db.commit()
+        db.refresh(user)
 
     token = create_access_token(
         user_id=user.id,

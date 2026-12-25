@@ -4,7 +4,6 @@ export type MessageStatus = "pending" | "processing" | "completed" | "failed";
 
 export interface UserProfile {
   id: number;
-  telegram_id: number;
   username: string | null;
   first_name: string | null;
   default_thinking_level: ThinkingLevel;

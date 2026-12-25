@@ -12,17 +12,21 @@ from tests.conftest import (
 def test_telegram_auth_creates_and_retrieves_user(app_and_client):
     _, client = app_and_client
     token, user = authenticate_user(client, telegram_id=1001, username="alice", first_name="Alice")
-    assert user["telegram_id"] == 1001
+    assert user["id"] > 0
+    assert "telegram_id" not in user
+    assert user["username"] == "alice"
     assert user["default_thinking_level"] == "normal"
 
     # Re-authenticating updates metadata without creating a duplicate user
     token2, user2 = authenticate_user(client, telegram_id=1001, username="alice_new", first_name="Alice Updated")
     assert user2["id"] == user["id"]
     assert user2["username"] == "alice_new"
+    assert "telegram_id" not in user2
 
     me = client.get("/api/auth/me", headers=auth_headers(token2))
     assert me.status_code == 200
     assert me.json()["first_name"] == "Alice Updated"
+    assert "telegram_id" not in me.json()
 
 
 def test_telegram_auth_rejects_invalid_and_expired_init_data(app_and_client):

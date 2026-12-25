@@ -1,6 +1,6 @@
-from typing import List
+from typing import List, Optional
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 
 from app.api.deps import (
     enforce_rate_limit,
@@ -35,10 +35,16 @@ def _to_summary(conv, has_active: bool) -> ConversationSummaryResponse:
 
 @router.get("", response_model=List[ConversationSummaryResponse])
 def list_conversations(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(enforce_read_rate_limit),
     chat_service: ChatService = Depends(get_chat_service),
 ) -> List[ConversationSummaryResponse]:
-    items = chat_service.list_conversations(current_user)
+    items = chat_service.list_conversations(
+        current_user,
+        limit=limit,
+        offset=offset,
+    )
     return [_to_summary(conv, has_active) for conv, has_active in items]
 
 
@@ -67,12 +73,16 @@ def create_conversation_with_first_message(
 @router.get("/{conversation_id}", response_model=ConversationDetailResponse)
 def get_conversation(
     conversation_id: int,
+    limit: int = Query(default=100, ge=1, le=500),
+    before_id: Optional[int] = Query(default=None, ge=1),
     current_user: User = Depends(enforce_read_rate_limit),
     chat_service: ChatService = Depends(get_chat_service),
 ) -> ConversationDetailResponse:
     conv, messages, has_active = chat_service.get_conversation_detail(
         user=current_user,
         conversation_id=conversation_id,
+        limit=limit,
+        before_id=before_id,
     )
     return ConversationDetailResponse(
         conversation=_to_summary(conv, has_active=has_active),

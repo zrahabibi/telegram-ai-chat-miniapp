@@ -8,6 +8,11 @@ import type {
   UserProfile,
 } from "../types/api";
 
+export const MAX_CACHED_CONVERSATIONS = 10;
+const BASE_POLL_INTERVAL_MS = 1500;
+const STEADY_POLL_INTERVAL_MS = 2500;
+const MAX_BACKOFF_INTERVAL_MS = 15000;
+
 interface UseChatAppParams {
   token: string | null;
   user: UserProfile | null;
@@ -25,6 +30,29 @@ function sortByRecent(list: ConversationSummary[]): ConversationSummary[] {
     const diff = new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
     return diff !== 0 ? diff : b.id - a.id;
   });
+}
+
+function pruneMessageCache(
+  cache: Record<number, Message[]>,
+  order: number[],
+  protectedIds: Set<number>
+): Record<number, Message[]> {
+  const keys = Object.keys(cache).map(Number);
+  if (keys.length <= MAX_CACHED_CONVERSATIONS) {
+    return cache;
+  }
+
+  const nextCache: Record<number, Message[]> = { ...cache };
+  // Evict oldest non-protected conversations first
+  for (const id of order) {
+    if (Object.keys(nextCache).length <= MAX_CACHED_CONVERSATIONS) {
+      break;
+    }
+    if (!protectedIds.has(id) && id in nextCache) {
+      delete nextCache[id];
+    }
+  }
+  return nextCache;
 }
 
 export function useChatApp({
@@ -57,7 +85,33 @@ export function useChatApp({
   const tokenRef = useRef(token);
   tokenRef.current = token;
 
+  const cacheOrderRef = useRef<number[]>([]);
   const selectionSeqRef = useRef(0);
+
+  const updateCachedMessages = useCallback(
+    (conversationId: number, updater: (existing: Message[]) => Message[]) => {
+      cacheOrderRef.current = [
+        ...cacheOrderRef.current.filter((id) => id !== conversationId),
+        conversationId,
+      ];
+      setMessagesByConversation((prev) => {
+        const existing = prev[conversationId] ?? [];
+        const updated: Record<number, Message[]> = {
+          ...prev,
+          [conversationId]: updater(existing),
+        };
+        const protectedIds = new Set<number>([conversationId]);
+        if (activeConversationIdRef.current !== null) {
+          protectedIds.add(activeConversationIdRef.current);
+        }
+        for (const id of Object.keys(pollTargetsRef.current)) {
+          protectedIds.add(Number(id));
+        }
+        return pruneMessageCache(updated, cacheOrderRef.current, protectedIds);
+      });
+    },
+    []
+  );
 
   /**
    * Execute an authenticated API call. If the backend returns HTTP 401 (e.g. short-lived
@@ -134,10 +188,7 @@ export function useChatApp({
         const detail = await runWithReauth((t) =>
           apiClient.getConversation(t, conversationId)
         );
-        setMessagesByConversation((prev) => ({
-          ...prev,
-          [conversationId]: detail.messages,
-        }));
+        updateCachedMessages(conversationId, () => detail.messages);
         setConversations((prev) => {
           const exists = prev.some((c) => c.id === detail.conversation.id);
           const updated = exists
@@ -174,7 +225,7 @@ export function useChatApp({
         }
       }
     },
-    [runWithReauth]
+    [runWithReauth, updateCachedMessages]
   );
 
   const startNewChat = useCallback(() => {
@@ -185,81 +236,159 @@ export function useChatApp({
     setDraftThinkingLevel(user?.default_thinking_level ?? "normal");
   }, [user?.default_thinking_level]);
 
-  // Background polling across ALL in-flight conversations (switching never cancels)
+  // Sequential, visibility-aware polling with transient error backoff across ALL in-flight conversations
   useEffect(() => {
     if (!token) return;
     const keys = Object.keys(pollTargets);
     if (keys.length === 0) return;
 
     let cancelled = false;
+    let inFlight = false;
+    let timeoutId: number | null = null;
+    let consecutiveErrors = 0;
+    let successfulPolls = 0;
 
-    const pollOnce = async () => {
-      const targets = Object.values(pollTargetsRef.current);
-      await Promise.all(
-        targets.map(async (target) => {
-          try {
-            const res = await runWithReauth((t) =>
-              apiClient.getMessageStatus(t, target.conversationId, target.messageId)
-            );
-            if (cancelled) return;
-
-            const updatedMsg = res.message;
-            setMessagesByConversation((prev) => {
-              const existing = prev[target.conversationId] ?? [];
-              const found = existing.some((m) => m.id === updatedMsg.id);
-              const nextMessages = found
-                ? existing.map((m) => (m.id === updatedMsg.id ? updatedMsg : m))
-                : [...existing, updatedMsg];
-              return { ...prev, [target.conversationId]: nextMessages };
-            });
-
-            const finished =
-              updatedMsg.status === "completed" || updatedMsg.status === "failed";
-            setConversations((prev) =>
-              sortByRecent(
-                prev.map((c) =>
-                  c.id === target.conversationId
-                    ? {
-                        ...c,
-                        updated_at: res.conversation_updated_at,
-                        has_active_generation: !finished,
-                      }
-                    : c
-                )
-              )
-            );
-
-            if (finished) {
-              setPollTargets((prev) => {
-                const copy = { ...prev };
-                delete copy[target.conversationId];
-                return copy;
-              });
-            }
-          } catch (err) {
-            // Stop polling on terminal auth/not-found errors to prevent infinite loops
-            if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
-              setPollTargets((prev) => {
-                if (!(target.conversationId in prev)) return prev;
-                const copy = { ...prev };
-                delete copy[target.conversationId];
-                return copy;
-              });
-            }
-          }
-        })
-      );
+    const clearTimer = () => {
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+        timeoutId = null;
+      }
     };
 
-    const intervalId = window.setInterval(() => {
-      void pollOnce();
-    }, 1200);
+    const scheduleNext = (delayMs: number) => {
+      clearTimer();
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      if (Object.keys(pollTargetsRef.current).length === 0) {
+        return;
+      }
+      timeoutId = window.setTimeout(() => {
+        timeoutId = null;
+        void pollOnce();
+      }, delayMs);
+    };
+
+    const pollOnce = async () => {
+      if (cancelled || inFlight) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+
+      const targets = Object.values(pollTargetsRef.current);
+      if (targets.length === 0) return;
+
+      inFlight = true;
+      let hadTransientError = false;
+      let maxRetryAfterMs = 0;
+      let remainingCount = targets.length;
+
+      try {
+        await Promise.all(
+          targets.map(async (target) => {
+            try {
+              const res = await runWithReauth((t) =>
+                apiClient.getMessageStatus(t, target.conversationId, target.messageId)
+              );
+              if (cancelled) return;
+
+              const updatedMsg = res.message;
+              updateCachedMessages(target.conversationId, (existing) => {
+                const found = existing.some((m) => m.id === updatedMsg.id);
+                return found
+                  ? existing.map((m) => (m.id === updatedMsg.id ? updatedMsg : m))
+                  : [...existing, updatedMsg];
+              });
+
+              const finished =
+                updatedMsg.status === "completed" || updatedMsg.status === "failed";
+              setConversations((prev) =>
+                sortByRecent(
+                  prev.map((c) =>
+                    c.id === target.conversationId
+                      ? {
+                          ...c,
+                          updated_at: res.conversation_updated_at,
+                          has_active_generation: !finished,
+                        }
+                      : c
+                  )
+                )
+              );
+
+              if (finished) {
+                remainingCount -= 1;
+                setPollTargets((prev) => {
+                  const copy = { ...prev };
+                  delete copy[target.conversationId];
+                  return copy;
+                });
+              }
+            } catch (err) {
+              if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
+                remainingCount -= 1;
+                setPollTargets((prev) => {
+                  if (!(target.conversationId in prev)) return prev;
+                  const copy = { ...prev };
+                  delete copy[target.conversationId];
+                  return copy;
+                });
+                return;
+              }
+              hadTransientError = true;
+              if (err instanceof ApiError && err.retryAfterSeconds) {
+                maxRetryAfterMs = Math.max(maxRetryAfterMs, err.retryAfterSeconds * 1000);
+              }
+            }
+          })
+        );
+      } finally {
+        inFlight = false;
+      }
+
+      if (cancelled || remainingCount <= 0) return;
+
+      if (hadTransientError) {
+        consecutiveErrors += 1;
+        const expDelay = Math.min(
+          BASE_POLL_INTERVAL_MS * Math.pow(2, consecutiveErrors),
+          MAX_BACKOFF_INTERVAL_MS
+        );
+        scheduleNext(Math.min(Math.max(expDelay, maxRetryAfterMs), MAX_BACKOFF_INTERVAL_MS));
+      } else {
+        consecutiveErrors = 0;
+        successfulPolls += 1;
+        const nextDelay =
+          successfulPolls >= 5 ? STEADY_POLL_INTERVAL_MS : BASE_POLL_INTERVAL_MS;
+        scheduleNext(nextDelay);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (cancelled) return;
+      if (document.visibilityState === "hidden") {
+        clearTimer();
+      } else if (Object.keys(pollTargetsRef.current).length > 0) {
+        clearTimer();
+        void pollOnce();
+      }
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+
+    scheduleNext(BASE_POLL_INTERVAL_MS);
 
     return () => {
       cancelled = true;
-      window.clearInterval(intervalId);
+      clearTimer();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
     };
-  }, [token, runWithReauth, Object.keys(pollTargets).sort().join(",")]);
+  }, [token, runWithReauth, updateCachedMessages, Object.keys(pollTargets).sort().join(",")]);
 
   const activeConversation = useMemo(
     () => conversations.find((c) => c.id === activeConversationId) ?? null,
@@ -347,13 +476,11 @@ export function useChatApp({
           const filtered = prev.filter((c) => c.id !== conv.id);
           return sortByRecent([conv, ...filtered]);
         });
-        setMessagesByConversation((prev) => {
-          const existing = prev[conv.id] ?? [];
-          return {
-            ...prev,
-            [conv.id]: [...existing, response.user_message, response.assistant_message],
-          };
-        });
+        updateCachedMessages(conv.id, (existing) => [
+          ...existing,
+          response.user_message,
+          response.assistant_message,
+        ]);
         setPollTargets((prev) => ({
           ...prev,
           [conv.id]: {
@@ -371,7 +498,7 @@ export function useChatApp({
         setIsSending(false);
       }
     },
-    [activeConversationId, draftThinkingLevel, isSending, runWithReauth]
+    [activeConversationId, draftThinkingLevel, isSending, runWithReauth, updateCachedMessages]
   );
 
   const retryMessage = useCallback(
@@ -385,12 +512,9 @@ export function useChatApp({
           apiClient.retryMessage(t, targetConversationId, messageId)
         );
         const updatedMsg = res.message;
-        setMessagesByConversation((prev) => ({
-          ...prev,
-          [targetConversationId]: (prev[targetConversationId] ?? []).map((m) =>
-            m.id === updatedMsg.id ? updatedMsg : m
-          ),
-        }));
+        updateCachedMessages(targetConversationId, (existing) =>
+          existing.map((m) => (m.id === updatedMsg.id ? updatedMsg : m))
+        );
         setConversations((prev) =>
           sortByRecent(
             prev.map((c) =>
@@ -419,7 +543,7 @@ export function useChatApp({
         setRetryingMessageId(null);
       }
     },
-    [activeConversationId, runWithReauth]
+    [activeConversationId, runWithReauth, updateCachedMessages]
   );
 
   return {

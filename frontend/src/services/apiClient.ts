@@ -9,19 +9,39 @@ import type {
   UserProfile,
 } from "../types/api";
 
+export const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
+
 export class ApiError extends Error {
   status: number;
   isNetworkError: boolean;
+  isTimeout: boolean;
+  retryAfterSeconds: number | null;
 
-  constructor(message: string, status: number, isNetworkError = false) {
+  constructor(
+    message: string,
+    status: number,
+    isNetworkError = false,
+    options: { isTimeout?: boolean; retryAfterSeconds?: number | null } = {}
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.isNetworkError = isNetworkError;
+    this.isTimeout = options.isTimeout ?? false;
+    this.retryAfterSeconds = options.retryAfterSeconds ?? null;
   }
 }
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
+
+function parseRetryAfterSeconds(headerValue: string | null): number | null {
+  if (!headerValue) return null;
+  const parsed = Number.parseInt(headerValue.trim(), 10);
+  if (Number.isFinite(parsed) && parsed > 0) {
+    return parsed;
+  }
+  return null;
+}
 
 async function request<T>(
   path: string,
@@ -29,6 +49,7 @@ async function request<T>(
     method?: string;
     token?: string | null;
     body?: unknown;
+    timeoutMs?: number;
   } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {
@@ -41,19 +62,45 @@ async function request<T>(
     headers["Authorization"] = `Bearer ${options.token}`;
   }
 
+  const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  let didTimeout = false;
+  const timeoutId =
+    controller && timeoutMs > 0
+      ? window.setTimeout(() => {
+          didTimeout = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
   let response: Response;
   try {
     response = await fetch(`${API_BASE}${path}`, {
       method: options.method ?? "GET",
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: controller?.signal,
     });
-  } catch {
+  } catch (err) {
+    const isAbort =
+      didTimeout || (err instanceof Error && err.name === "AbortError");
+    if (isAbort) {
+      throw new ApiError(
+        "The request timed out. Please check your connection and try again.",
+        0,
+        true,
+        { isTimeout: true }
+      );
+    }
     throw new ApiError(
       "Unable to reach the server. Please check your connection and try again.",
       0,
       true
     );
+  } finally {
+    if (timeoutId !== null) {
+      window.clearTimeout(timeoutId);
+    }
   }
 
   let data: unknown = null;
@@ -71,7 +118,10 @@ async function request<T>(
       typeof (data as { detail: unknown }).detail === "string"
         ? (data as { detail: string }).detail
         : `Request failed with status ${response.status}`;
-    throw new ApiError(detail, response.status, false);
+    const retryAfterSeconds = parseRetryAfterSeconds(
+      response.headers?.get?.("Retry-After") ?? null
+    );
+    throw new ApiError(detail, response.status, false, { retryAfterSeconds });
   }
 
   return data as T;

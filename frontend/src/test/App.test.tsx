@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -39,16 +39,29 @@ function setTelegramInitData(initData: string) {
   };
 }
 
+function setDocumentVisibility(state: "visible" | "hidden") {
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: state,
+  });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
 describe("Telegram AI Chat Mini App UI", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();
     document.documentElement.classList.remove("dark");
     delete window.Telegram;
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
   });
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it("shows Telegram-only message when opened outside Telegram", async () => {
@@ -65,7 +78,6 @@ describe("Telegram AI Chat Mini App UI", () => {
       token_type: "bearer",
       user: {
         id: 1,
-        telegram_id: 100,
         username: "zahra",
         first_name: "Zahra",
         default_thinking_level: "normal",
@@ -75,7 +87,6 @@ describe("Telegram AI Chat Mini App UI", () => {
     mockedApi.listConversations.mockResolvedValue([]);
     mockedApi.updateDefaultThinkingLevel.mockResolvedValue({
       id: 1,
-      telegram_id: 100,
       username: "zahra",
       first_name: "Zahra",
       default_thinking_level: "high",
@@ -152,7 +163,6 @@ describe("Telegram AI Chat Mini App UI", () => {
       token_type: "bearer",
       user: {
         id: 1,
-        telegram_id: 100,
         username: "zahra",
         first_name: "Zahra",
         default_thinking_level: "normal",
@@ -252,7 +262,6 @@ describe("Telegram AI Chat Mini App UI", () => {
       token_type: "bearer",
       user: {
         id: 1,
-        telegram_id: 100,
         username: "zahra",
         first_name: "Zahra",
         default_thinking_level: "normal",
@@ -320,7 +329,6 @@ describe("Telegram AI Chat Mini App UI", () => {
       token_type: "bearer",
       user: {
         id: 1,
-        telegram_id: 100,
         username: "zahra",
         first_name: "Zahra",
         default_thinking_level: "normal",
@@ -352,7 +360,6 @@ describe("Telegram AI Chat Mini App UI", () => {
         token_type: "bearer",
         user: {
           id: 1,
-          telegram_id: 100,
           username: "zahra",
           first_name: "Zahra",
           default_thinking_level: "normal",
@@ -364,7 +371,6 @@ describe("Telegram AI Chat Mini App UI", () => {
         token_type: "bearer",
         user: {
           id: 1,
-          telegram_id: 100,
           username: "zahra",
           first_name: "Zahra",
           default_thinking_level: "normal",
@@ -427,5 +433,192 @@ describe("Telegram AI Chat Mini App UI", () => {
       );
     });
     expect(await screen.findByText("Generating response...")).toBeInTheDocument();
+  });
+
+  it("polls sequentially without overlap, pauses when hidden, and backs off on transient errors", async () => {
+    vi.useFakeTimers();
+    setTelegramInitData("user=%7B%22id%22%3A1%7D&auth_date=1750000000&hash=abc");
+
+    mockedApi.authenticateTelegram.mockResolvedValue({
+      access_token: "token-123",
+      token_type: "bearer",
+      user: {
+        id: 1,
+        username: "zahra",
+        first_name: "Zahra",
+        default_thinking_level: "normal",
+        created_at: "2026-12-24T00:00:00Z",
+      },
+    });
+    mockedApi.listConversations.mockResolvedValue([]);
+    mockedApi.createConversationAndSend.mockResolvedValue({
+      conversation: {
+        id: 40,
+        title: "Polling test",
+        thinking_level: "normal",
+        has_active_generation: true,
+        created_at: "2026-12-24T00:01:00Z",
+        updated_at: "2026-12-24T00:01:00Z",
+      },
+      user_message: {
+        id: 400,
+        conversation_id: 40,
+        role: "user",
+        content: "Polling test",
+        status: "completed",
+        error_message: null,
+        reply_to_message_id: null,
+        attempt_count: 0,
+        thinking_level_used: null,
+        created_at: "2026-12-24T00:01:00Z",
+        updated_at: "2026-12-24T00:01:00Z",
+      },
+      assistant_message: {
+        id: 401,
+        conversation_id: 40,
+        role: "assistant",
+        content: "",
+        status: "processing",
+        error_message: null,
+        reply_to_message_id: 400,
+        attempt_count: 1,
+        thinking_level_used: "normal",
+        created_at: "2026-12-24T00:01:00Z",
+        updated_at: "2026-12-24T00:01:00Z",
+      },
+    });
+
+    // Keep first poll pending to verify no overlapping second poll is fired while in-flight
+    let resolveFirstPoll: ((val: Awaited<ReturnType<typeof apiClient.getMessageStatus>>) => void) | null = null;
+    mockedApi.getMessageStatus
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirstPoll = resolve;
+          })
+      )
+      .mockRejectedValueOnce(
+        new ApiError("Too many requests", 429, false, { retryAfterSeconds: 4 })
+      )
+      .mockResolvedValueOnce({
+        message: {
+          id: 401,
+          conversation_id: 40,
+          role: "assistant",
+          content: "Final reply after backoff",
+          status: "completed",
+          error_message: null,
+          reply_to_message_id: 400,
+          attempt_count: 1,
+          thinking_level_used: "normal",
+          created_at: "2026-12-24T00:01:00Z",
+          updated_at: "2026-12-24T00:01:10Z",
+        },
+        conversation_updated_at: "2026-12-24T00:01:10Z",
+      });
+
+    render(<App />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const input = screen.getByLabelText("Message input");
+    fireEvent.change(input, { target: { value: "Polling test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Advance 1500ms -> first poll fires
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+    expect(mockedApi.getMessageStatus).toHaveBeenCalledTimes(1);
+
+    // Advance another 5000ms while first poll is STILL pending -> must NOT overlap!
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(mockedApi.getMessageStatus).toHaveBeenCalledTimes(1);
+
+    // Resolve first poll (still processing)
+    await act(async () => {
+      resolveFirstPoll?.({
+        message: {
+          id: 401,
+          conversation_id: 40,
+          role: "assistant",
+          content: "",
+          status: "processing",
+          error_message: null,
+          reply_to_message_id: 400,
+          attempt_count: 1,
+          thinking_level_used: "normal",
+          created_at: "2026-12-24T00:01:00Z",
+          updated_at: "2026-12-24T00:01:02Z",
+        },
+        conversation_updated_at: "2026-12-24T00:01:02Z",
+      });
+      await Promise.resolve();
+    });
+
+    // Hide document -> polling must pause completely
+    await act(async () => {
+      setDocumentVisibility("hidden");
+      vi.advanceTimersByTime(10000);
+    });
+    expect(mockedApi.getMessageStatus).toHaveBeenCalledTimes(1);
+
+    // Show document -> immediately resumes (2nd poll hits 429 with Retry-After: 4s)
+    await act(async () => {
+      setDocumentVisibility("visible");
+      await Promise.resolve();
+    });
+    expect(mockedApi.getMessageStatus).toHaveBeenCalledTimes(2);
+
+    // Before 4s Retry-After backoff elapses, no 3rd poll fires
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(mockedApi.getMessageStatus).toHaveBeenCalledTimes(2);
+
+    // After 4s total backoff, 3rd poll fires and completes cleanly
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+      await Promise.resolve();
+    });
+    expect(mockedApi.getMessageStatus).toHaveBeenCalledTimes(3);
+    expect(screen.getByText("Final reply after backoff")).toBeInTheDocument();
+  });
+
+  it("aborts hung HTTP requests with a timeout ApiError", async () => {
+    vi.useFakeTimers();
+    const actualMod = await vi.importActual<typeof import("../services/apiClient")>(
+      "../services/apiClient"
+    );
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      (_input, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            const abortErr = new Error("Aborted");
+            abortErr.name = "AbortError";
+            reject(abortErr);
+          });
+        })
+    );
+
+    const pending = actualMod.apiClient.listConversations("token-123");
+    const caught = pending.catch((err) => err);
+
+    await act(async () => {
+      vi.advanceTimersByTime(actualMod.DEFAULT_REQUEST_TIMEOUT_MS + 50);
+    });
+
+    const err = await caught;
+    expect(err).toBeInstanceOf(actualMod.ApiError);
+    expect(err.isTimeout).toBe(true);
+    expect(err.message).toMatch(/timed out/i);
+    fetchSpy.mockRestore();
   });
 });

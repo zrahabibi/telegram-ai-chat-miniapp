@@ -3,8 +3,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import threading
+import time
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Optional, Protocol, Sequence
 
 from app.ai.exceptions import AIServiceError
 
@@ -19,6 +22,9 @@ THINKING_LEVEL_MAP: dict[str, str] = {
 
 # Transient HTTP status codes eligible for limited automatic retry with exponential backoff
 RETRYABLE_HTTP_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+
+# Upstream overload status codes that trip the lightweight circuit breaker
+CIRCUIT_BREAKER_STATUS_CODES: frozenset[int] = frozenset({429, 503})
 
 SYSTEM_INSTRUCTION = (
     "You are a helpful, concise, and knowledgeable AI assistant inside a Telegram chat app. "
@@ -41,6 +47,68 @@ class AIClientProtocol(Protocol):
     ) -> str: ...
 
 
+class UpstreamCircuitBreaker:
+    """
+    Lightweight per-key circuit breaker preventing retry storms during sustained
+    upstream 429/503 outages. Scoped by (model, thinking_level) so High-thinking
+    503 overload does not block healthy Normal requests.
+    """
+
+    def __init__(
+        self,
+        failure_threshold: int = 5,
+        cooldown_seconds: float = 20.0,
+        time_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.failure_threshold = max(0, int(failure_threshold))
+        self.cooldown_seconds = max(0.1, float(cooldown_seconds))
+        self._time_fn = time_fn
+        self._lock = threading.Lock()
+        self._failures: dict[str, int] = {}
+        self._open_until: dict[str, float] = {}
+
+    def check_open(self, key: str) -> Optional[float]:
+        """Return remaining cooldown seconds if circuit is open, else None."""
+        if self.failure_threshold <= 0:
+            return None
+        now = self._time_fn()
+        with self._lock:
+            until = self._open_until.get(key)
+            if until is None:
+                return None
+            remaining = until - now
+            if remaining > 0:
+                return remaining
+            # Cooldown expired -> transition to half-open (allow probe)
+            del self._open_until[key]
+            return None
+
+    def record_success(self, key: str) -> None:
+        if self.failure_threshold <= 0:
+            return
+        with self._lock:
+            self._failures.pop(key, None)
+            self._open_until.pop(key, None)
+
+    def record_overload_failure(self, key: str) -> bool:
+        """Record a 429/503 failure. Returns True if the circuit tripped open."""
+        if self.failure_threshold <= 0:
+            return False
+        now = self._time_fn()
+        with self._lock:
+            count = self._failures.get(key, 0) + 1
+            self._failures[key] = count
+            if count >= self.failure_threshold:
+                self._open_until[key] = now + self.cooldown_seconds
+                return True
+            return False
+
+    def reset(self) -> None:
+        with self._lock:
+            self._failures.clear()
+            self._open_until.clear()
+
+
 class GemmaAIService:
     """Google Gen AI SDK wrapper for Gemma 4 models."""
 
@@ -48,19 +116,29 @@ class GemmaAIService:
         self,
         api_key: str,
         model_name: str = "gemma-4-26b-a4b-it",
-        timeout_seconds: int = 90,
-        max_retries: int = 3,
+        timeout_seconds: int = 45,
+        total_deadline_seconds: Optional[float] = 120.0,
+        max_retries: int = 2,
         retry_base_delay_seconds: float = 1.0,
         retry_max_delay_seconds: float = 8.0,
         retry_jitter_ratio: float = 0.2,
         max_output_tokens_normal: int = 2048,
         max_output_tokens_high: int = 4096,
+        circuit_breaker_failure_threshold: int = 5,
+        circuit_breaker_cooldown_seconds: float = 20.0,
+        attempt_slot_factory: Optional[Callable[[], AbstractAsyncContextManager[None]]] = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         random_fn: Callable[[], float] = random.random,
+        time_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self._api_key = api_key
         self.model_name = model_name
-        self.timeout_seconds = timeout_seconds
+        self.timeout_seconds = max(1, int(timeout_seconds))
+        self.total_deadline_seconds = (
+            float(total_deadline_seconds)
+            if total_deadline_seconds is not None and total_deadline_seconds > 0
+            else None
+        )
         self.max_retries = max(0, int(max_retries))
         self.retry_base_delay_seconds = max(0.0, float(retry_base_delay_seconds))
         self.retry_max_delay_seconds = max(
@@ -69,8 +147,57 @@ class GemmaAIService:
         self.retry_jitter_ratio = max(0.0, float(retry_jitter_ratio))
         self.max_output_tokens_normal = max(1, int(max_output_tokens_normal))
         self.max_output_tokens_high = max(1, int(max_output_tokens_high))
+        self._attempt_slot_factory = attempt_slot_factory
         self._sleep_fn = sleep_fn
         self._random_fn = random_fn
+        self._time_fn = time_fn
+
+        self._client_lock = threading.Lock()
+        self._client: Any = None
+        self._circuit_breaker = UpstreamCircuitBreaker(
+            failure_threshold=circuit_breaker_failure_threshold,
+            cooldown_seconds=circuit_breaker_cooldown_seconds,
+            time_fn=time_fn,
+        )
+
+    @property
+    def manages_attempt_slots(self) -> bool:
+        return self._attempt_slot_factory is not None
+
+    def set_attempt_slot_factory(
+        self,
+        factory: Optional[Callable[[], AbstractAsyncContextManager[None]]],
+    ) -> None:
+        """Attach a concurrency-slot context manager acquired per individual HTTP attempt."""
+        self._attempt_slot_factory = factory
+
+    def _get_or_create_client(self, genai_mod: Any, types_mod: Any) -> Any:
+        """Reuse one genai.Client per service instance to avoid per-request pool leaks."""
+        client = self._client
+        if client is not None:
+            return client
+        with self._client_lock:
+            if self._client is None:
+                self._client = genai_mod.Client(
+                    api_key=self._api_key,
+                    http_options=types_mod.HttpOptions(
+                        timeout=int(self.timeout_seconds * 1000)
+                    ),
+                )
+            return self._client
+
+    def close(self) -> None:
+        """Close and release the underlying Google Gen AI HTTP client cleanly."""
+        with self._client_lock:
+            client = self._client
+            self._client = None
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    logger.warning("Error closing Google Gen AI client during shutdown.")
 
     @staticmethod
     def map_thinking_level(thinking_level: str) -> str:
@@ -289,12 +416,7 @@ class GemmaAIService:
             ) from exc
 
         config = self._build_generate_config(types, thinking_level)
-
-        client = genai.Client(
-            api_key=self._api_key,
-            http_options=types.HttpOptions(timeout=int(self.timeout_seconds * 1000)),
-        )
-
+        client = self._get_or_create_client(genai, types)
         contents = self._build_contents(types, turns)
 
         try:
@@ -337,18 +459,66 @@ class GemmaAIService:
         thinking_level: str,
     ) -> str:
         """
-        Execute Gemma 4 generation with limited exponential-backoff retries for
-        temporary HTTP 429, 500, 502, 503, and 504 errors.
+        Execute Gemma 4 generation with:
+        - Per-(model, thinking_level) circuit breaker for sustained 429/503 overload
+        - Per-attempt concurrency slot acquisition (released during retry backoff sleep)
+        - Overall wall-clock deadline strictly bounded below stale recovery timeout
+        - Limited exponential-backoff retries for temporary 429/500/502/503/504 errors
         Never switches models and never mutates database records during retries.
         """
+        breaker_key = f"{self.model_name}:{thinking_level}"
+        cooldown_remaining = self._circuit_breaker.check_open(breaker_key)
+        if cooldown_remaining is not None:
+            logger.warning(
+                "Circuit breaker open for %s (%.1fs remaining); failing fast.",
+                breaker_key,
+                cooldown_remaining,
+            )
+            raise AIServiceError(
+                code="service_unavailable",
+                user_message="The AI model is temporarily unavailable due to high demand. Please wait a moment and tap Retry.",
+                retryable=True,
+                status_code=503,
+            )
+
         total_attempts = 1 + self.max_retries
+        deadline = (
+            self._time_fn() + self.total_deadline_seconds
+            if self.total_deadline_seconds is not None
+            else None
+        )
 
         for attempt in range(total_attempts):
+            attempt_timeout = float(self.timeout_seconds + 5)
+            if deadline is not None:
+                remaining = deadline - self._time_fn()
+                if remaining <= 0:
+                    logger.warning(
+                        "Total generation deadline reached before attempt %s/%s for model=%s",
+                        attempt + 1,
+                        total_attempts,
+                        self.model_name,
+                    )
+                    raise AIServiceError(
+                        code="timeout",
+                        user_message="The AI response timed out. Please retry.",
+                        retryable=True,
+                    )
+                attempt_timeout = min(attempt_timeout, remaining)
+
+            slot_cm = (
+                self._attempt_slot_factory()
+                if self._attempt_slot_factory is not None
+                else nullcontext()
+            )
             try:
-                return await asyncio.wait_for(
-                    asyncio.to_thread(self._sync_generate, turns, thinking_level),
-                    timeout=self.timeout_seconds + 5,
-                )
+                async with slot_cm:
+                    reply_text = await asyncio.wait_for(
+                        asyncio.to_thread(self._sync_generate, turns, thinking_level),
+                        timeout=attempt_timeout,
+                    )
+                self._circuit_breaker.record_success(breaker_key)
+                return reply_text
             except asyncio.TimeoutError as exc:
                 logger.warning("Async timeout waiting for model=%s", self.model_name)
                 raise AIServiceError(
@@ -357,10 +527,29 @@ class GemmaAIService:
                     retryable=True,
                 ) from exc
             except AIServiceError as exc:
+                if exc.status_code in CIRCUIT_BREAKER_STATUS_CODES:
+                    tripped = self._circuit_breaker.record_overload_failure(breaker_key)
+                    if tripped:
+                        logger.warning(
+                            "Circuit breaker tripped for %s after repeated HTTP %s responses.",
+                            breaker_key,
+                            exc.status_code,
+                        )
+                        raise
+
                 is_transient_http = exc.status_code in RETRYABLE_HTTP_STATUS_CODES
                 has_retries_left = attempt < (total_attempts - 1)
                 if is_transient_http and has_retries_left:
                     delay = self._compute_backoff_delay(attempt)
+                    if deadline is not None and (deadline - self._time_fn()) <= delay:
+                        logger.warning(
+                            "Skipping retry %s/%s for model=%s because remaining deadline is <= backoff %.2fs",
+                            attempt + 2,
+                            total_attempts,
+                            self.model_name,
+                            delay,
+                        )
+                        raise
                     logger.warning(
                         "Transient HTTP %s from model=%s (thinking_level=%s); "
                         "retrying attempt %s/%s in %.2fs",
@@ -371,6 +560,7 @@ class GemmaAIService:
                         total_attempts,
                         delay,
                     )
+                    # Note: slot_cm has already exited, so global capacity is NOT held during sleep
                     await self._sleep_fn(delay)
                     continue
 

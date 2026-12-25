@@ -14,11 +14,18 @@ class ConversationRepository:
     def __init__(self, db: Session) -> None:
         self.db = db
 
-    def list_for_user(self, user_id: int) -> List[Conversation]:
+    def list_for_user(
+        self,
+        user_id: int,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> List[Conversation]:
         stmt = (
             select(Conversation)
             .where(Conversation.user_id == user_id)
             .order_by(desc(Conversation.updated_at), desc(Conversation.id))
+            .offset(max(0, int(offset)))
+            .limit(max(1, int(limit)))
         )
         return list(self.db.execute(stmt).scalars().all())
 

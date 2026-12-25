@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 from typing import List, Optional, Tuple
 
 from fastapi import HTTPException, status
@@ -12,6 +13,7 @@ from app.models.message import Message, MessageRole, MessageStatus
 from app.models.user import User
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.message_repository import MessageRepository
+from app.repositories.user_repository import UserRepository
 from app.services.generation_manager import GenerationManager
 from app.services.title_service import generate_conversation_title
 
@@ -30,6 +32,7 @@ class ChatService:
         max_manual_retries_per_message: int = 5,
     ) -> None:
         self.db = db
+        self.user_repo = UserRepository(db)
         self.conv_repo = ConversationRepository(db)
         self.msg_repo = MessageRepository(db)
         self.generation_manager = generation_manager
@@ -39,17 +42,19 @@ class ChatService:
         self.max_concurrent_generations_global = max_concurrent_generations_global
         self.max_manual_retries_per_message = max_manual_retries_per_message
 
-    def _enforce_generation_quotas(self, user: User) -> None:
+    def _enforce_generation_quotas_in_tx(self, user: User) -> None:
         """
         Enforce per-user concurrency, global concurrency, and DB-backed daily quota
-        before admitting a new AI generation or manual retry.
+        inside the caller's active locked transaction (after locking the user row).
+        Never calls db.commit(), preserving all active FOR UPDATE locks until the
+        calling method commits the new/updated assistant message atomically.
         """
-        recovered = self.msg_repo.recover_stale_messages(
+        # Flush-only stale recovery keeps locks held while making newly failed rows
+        # immediately visible to the subsequent active-count queries in this transaction.
+        self.msg_repo.recover_stale_messages(
             self.stale_timeout_seconds,
             user_id=user.id,
         )
-        if recovered:
-            self.db.commit()
 
         if self.max_concurrent_generations_per_user > 0:
             user_active = self.msg_repo.count_active_generations_for_user(user.id)
@@ -98,6 +103,7 @@ class ChatService:
                 assistant_message_id=assistant_msg.id,
                 user_message_id=user_message_id,
                 thinking_level=thinking_level,
+                expected_attempt_count=assistant_msg.attempt_count,
             )
         except Exception as exc:
             logger.exception(
@@ -119,7 +125,12 @@ class ChatService:
                 detail="Failed to start response generation. Please retry.",
             ) from exc
 
-    def list_conversations(self, user: User) -> List[Tuple[Conversation, bool]]:
+    def list_conversations(
+        self,
+        user: User,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> List[Tuple[Conversation, bool]]:
         # Recover stale tasks strictly within this user's own conversations
         recovered = self.msg_repo.recover_stale_messages(
             self.stale_timeout_seconds,
@@ -128,7 +139,11 @@ class ChatService:
         if recovered:
             self.db.commit()
 
-        conversations = self.conv_repo.list_for_user(user.id)
+        conversations = self.conv_repo.list_for_user(
+            user.id,
+            limit=limit,
+            offset=offset,
+        )
         active_ids = self.conv_repo.get_active_conversation_ids([c.id for c in conversations])
         return [(conv, conv.id in active_ids) for conv in conversations]
 
@@ -136,6 +151,8 @@ class ChatService:
         self,
         user: User,
         conversation_id: int,
+        limit: Optional[int] = 100,
+        before_id: Optional[int] = None,
     ) -> Tuple[Conversation, List[Message], bool]:
         conv = self.conv_repo.get_for_user(conversation_id, user.id)
         if conv is None:
@@ -152,7 +169,11 @@ class ChatService:
         if recovered:
             self.db.commit()
 
-        messages = self.msg_repo.list_for_conversation(conv.id)
+        messages = self.msg_repo.list_for_conversation(
+            conv.id,
+            limit=limit,
+            before_id=before_id,
+        )
         has_active = any(m.status in MessageStatus.ACTIVE_STATUSES for m in messages)
         return conv, messages, has_active
 
@@ -169,6 +190,8 @@ class ChatService:
         conversation_id: int,
         thinking_level: str,
     ) -> Tuple[Conversation, bool]:
+        # Consistent lock order (users -> conversations) avoids deadlocks under concurrent requests
+        self.user_repo.lock_for_update(user.id)
         conv = self.conv_repo.get_for_user(conversation_id, user.id, for_update=True)
         if conv is None:
             raise HTTPException(
@@ -192,7 +215,9 @@ class ChatService:
         content: str,
         thinking_level: Optional[str] = None,
     ) -> Tuple[Conversation, Message, Message]:
-        self._enforce_generation_quotas(user)
+        # Lock user row first so simultaneous sends across conversations serialize atomically
+        self.user_repo.lock_for_update(user.id)
+        self._enforce_generation_quotas_in_tx(user)
 
         effective_level = thinking_level or user.default_thinking_level
         title = generate_conversation_title(content)
@@ -233,6 +258,8 @@ class ChatService:
         conversation_id: int,
         content: str,
     ) -> Tuple[Conversation, Message, Message]:
+        # Consistent lock order: users -> conversations (held until single final commit)
+        self.user_repo.lock_for_update(user.id)
         conv = self.conv_repo.get_for_user(conversation_id, user.id, for_update=True)
         if conv is None:
             raise HTTPException(
@@ -240,7 +267,7 @@ class ChatService:
                 detail="Conversation not found.",
             )
 
-        # Recover any stale in-flight message before checking concurrency lock
+        # Flush-only stale recovery preserves row locks
         self.msg_repo.recover_stale_messages(
             self.stale_timeout_seconds,
             conversation_id=conv.id,
@@ -254,7 +281,7 @@ class ChatService:
                 detail="A response is already being generated for this conversation.",
             )
 
-        self._enforce_generation_quotas(user)
+        self._enforce_generation_quotas_in_tx(user)
 
         user_msg = self.msg_repo.create_user_message(conv.id, content)
         assistant_msg = self.msg_repo.create_assistant_message(
@@ -283,27 +310,31 @@ class ChatService:
         conversation_id: int,
         message_id: int,
     ) -> Tuple[Message, Conversation]:
-        conv = self.conv_repo.get_for_user(conversation_id, user.id)
-        if conv is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Conversation not found.",
-            )
-
-        recovered = self.msg_repo.recover_stale_messages(
-            self.stale_timeout_seconds,
-            conversation_id=conv.id,
+        # Single ownership-scoped JOIN query (eliminates separate conversation + stale-scan queries)
+        result = self.msg_repo.get_with_conversation_for_user(
+            message_id=message_id,
+            conversation_id=conversation_id,
             user_id=user.id,
         )
-        if recovered:
-            self.db.commit()
-
-        msg = self.msg_repo.get_by_id(message_id, conv.id)
-        if msg is None:
+        if result is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Message not found.",
             )
+
+        msg, conv = result
+        if msg.status in MessageStatus.ACTIVE_STATUSES:
+            now = utc_now()
+            cutoff = now - timedelta(seconds=self.stale_timeout_seconds)
+            started_at = msg.processing_started_at or msg.updated_at
+            if started_at <= cutoff:
+                msg.status = MessageStatus.FAILED
+                msg.error_message = "Response generation timed out. Please retry."
+                msg.processing_started_at = None
+                msg.updated_at = now
+                self.db.commit()
+                self.db.refresh(msg)
+
         return msg, conv
 
     def retry_message(
@@ -312,6 +343,8 @@ class ChatService:
         conversation_id: int,
         message_id: int,
     ) -> Tuple[Message, Conversation]:
+        # Consistent lock order: users -> conversations (held until single final commit)
+        self.user_repo.lock_for_update(user.id)
         conv = self.conv_repo.get_for_user(conversation_id, user.id, for_update=True)
         if conv is None:
             raise HTTPException(
@@ -371,7 +404,7 @@ class ChatService:
                 detail="Maximum retry attempts reached for this response. Please send a new message.",
             )
 
-        self._enforce_generation_quotas(user)
+        self._enforce_generation_quotas_in_tx(user)
 
         now = utc_now()
         msg.status = MessageStatus.PROCESSING
