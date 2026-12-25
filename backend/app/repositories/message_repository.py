@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.base import utc_now
@@ -36,6 +36,42 @@ class MessageRepository:
             Message.status.in_(MessageStatus.ACTIVE_STATUSES),
         )
         return self.db.execute(stmt).scalars().first()
+
+    def count_active_generations_for_user(self, user_id: int) -> int:
+        stmt = (
+            select(func.count(Message.id))
+            .join(Conversation, Message.conversation_id == Conversation.id)
+            .where(
+                Conversation.user_id == user_id,
+                Message.role == MessageRole.ASSISTANT,
+                Message.status.in_(MessageStatus.ACTIVE_STATUSES),
+            )
+        )
+        return int(self.db.execute(stmt).scalar_one() or 0)
+
+    def count_active_generations_global(self) -> int:
+        stmt = select(func.count(Message.id)).where(
+            Message.role == MessageRole.ASSISTANT,
+            Message.status.in_(MessageStatus.ACTIVE_STATUSES),
+        )
+        return int(self.db.execute(stmt).scalar_one() or 0)
+
+    def count_daily_generations_for_user(self, user_id: int, since: datetime) -> int:
+        """
+        Count persistent user-initiated generation attempts (initial + manual retries)
+        in the database since `since` (UTC day start). Survives Render Free restarts
+        without requiring additional tables or migrations.
+        """
+        stmt = (
+            select(func.coalesce(func.sum(Message.attempt_count), 0))
+            .join(Conversation, Message.conversation_id == Conversation.id)
+            .where(
+                Conversation.user_id == user_id,
+                Message.role == MessageRole.ASSISTANT,
+                Message.updated_at >= since,
+            )
+        )
+        return int(self.db.execute(stmt).scalar_one() or 0)
 
     def create_user_message(self, conversation_id: int, content: str) -> Message:
         now = utc_now()

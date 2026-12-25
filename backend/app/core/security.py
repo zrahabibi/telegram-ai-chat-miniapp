@@ -22,10 +22,14 @@ class TelegramUserData:
     auth_date: int
 
 
+def _is_valid_int_timestamp(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def validate_telegram_init_data(
     init_data: str,
     bot_token: str,
-    max_age_seconds: int = 3600,
+    max_age_seconds: int = 600,
     now_ts: Optional[int] = None,
 ) -> TelegramUserData:
     """
@@ -36,6 +40,8 @@ def validate_telegram_init_data(
         raise AuthValidationError("Missing Telegram initData.")
     if not bot_token or not bot_token.strip():
         raise AuthValidationError("Server Telegram bot token is not configured.")
+    if isinstance(max_age_seconds, bool) or not isinstance(max_age_seconds, int) or max_age_seconds <= 0:
+        raise AuthValidationError("Invalid authentication max age policy.")
 
     pairs = parse_qsl(init_data, keep_blank_values=True, strict_parsing=False)
     if not pairs:
@@ -49,7 +55,7 @@ def validate_telegram_init_data(
     if not received_hash:
         raise AuthValidationError("Missing authentication hash.")
 
-    # Verify auth_date freshness
+    # Verify auth_date validity and freshness (reject zero, negative, future, and expired)
     auth_date_raw = data_map.get("auth_date")
     if not auth_date_raw:
         raise AuthValidationError("Missing auth_date.")
@@ -58,10 +64,13 @@ def validate_telegram_init_data(
     except ValueError as exc:
         raise AuthValidationError("Invalid auth_date.") from exc
 
+    if auth_date <= 0:
+        raise AuthValidationError("Invalid auth_date.")
+
     current_ts = int(time.time()) if now_ts is None else int(now_ts)
     if auth_date > current_ts + 60:
         raise AuthValidationError("Authentication timestamp is in the future.")
-    if max_age_seconds > 0 and (current_ts - auth_date) > max_age_seconds:
+    if (current_ts - auth_date) > max_age_seconds:
         raise AuthValidationError("Telegram authentication data has expired.")
 
     # Construct data_check_string sorted alphabetically by key
@@ -132,11 +141,16 @@ def create_access_token(
     user_id: int,
     telegram_id: int,
     secret_key: str,
-    expires_minutes: int = 60 * 24 * 7,
+    expires_minutes: int = 180,
     now_ts: Optional[int] = None,
 ) -> str:
     """Create a compact HS256 JWT for authenticated API sessions."""
+    if isinstance(expires_minutes, bool) or not isinstance(expires_minutes, int) or expires_minutes <= 0:
+        raise ValueError("expires_minutes must be a positive integer.")
+
     issued_at = int(time.time()) if now_ts is None else int(now_ts)
+    if issued_at <= 0:
+        raise ValueError("issued_at timestamp must be positive.")
     expires_at = issued_at + (expires_minutes * 60)
 
     header = {"alg": "HS256", "typ": "JWT"}
@@ -204,8 +218,13 @@ def decode_access_token(
 
     current_ts = int(time.time()) if now_ts is None else int(now_ts)
     exp = payload.get("exp")
-    if not isinstance(exp, int) or current_ts >= exp:
+    if not _is_valid_int_timestamp(exp) or current_ts >= exp:
         raise AuthValidationError("Session has expired. Please reopen the app.")
+
+    iat = payload.get("iat")
+    if iat is not None:
+        if not _is_valid_int_timestamp(iat) or iat > current_ts + 60 or iat >= exp:
+            raise AuthValidationError("Invalid session timestamp.")
 
     if "sub" not in payload or "tg_id" not in payload:
         raise AuthValidationError("Incomplete token claims.")

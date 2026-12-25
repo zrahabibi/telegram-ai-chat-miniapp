@@ -1,8 +1,9 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
-import { apiClient } from "../services/apiClient";
+import { MAX_MESSAGE_LENGTH } from "../features/chat/MessageInput";
+import { apiClient, ApiError } from "../services/apiClient";
 
 vi.mock("../services/apiClient", async () => {
   const actual = await vi.importActual<typeof import("../services/apiClient")>(
@@ -241,6 +242,7 @@ describe("Telegram AI Chat Mini App UI", () => {
     // Ensure user message was not duplicated
     expect(screen.getAllByText("Why did it fail?")).toHaveLength(1);
   });
+
   it("allows starting New Chat while a previous conversation is still generating", async () => {
     const user = userEvent.setup();
     setTelegramInitData("user=%7B%22id%22%3A1%7D&auth_date=1750000000&hash=abc");
@@ -308,5 +310,122 @@ describe("Telegram AI Chat Mini App UI", () => {
 
     // First conversation still shows active generation indicator in the sidebar
     expect(screen.getByLabelText("Generating response")).toBeInTheDocument();
+  });
+
+  it("enforces maxLength=16000 and updates the character counter", async () => {
+    setTelegramInitData("user=%7B%22id%22%3A1%7D&auth_date=1750000000&hash=abc");
+
+    mockedApi.authenticateTelegram.mockResolvedValue({
+      access_token: "token-123",
+      token_type: "bearer",
+      user: {
+        id: 1,
+        telegram_id: 100,
+        username: "zahra",
+        first_name: "Zahra",
+        default_thinking_level: "normal",
+        created_at: "2026-12-24T00:00:00Z",
+      },
+    });
+    mockedApi.listConversations.mockResolvedValue([]);
+
+    render(<App />);
+    expect(await screen.findByText(/Hi Zahra/i)).toBeInTheDocument();
+
+    const input = screen.getByLabelText("Message input") as HTMLTextAreaElement;
+    expect(input).toHaveAttribute("maxLength", String(MAX_MESSAGE_LENGTH));
+    expect(screen.getByTestId("message-char-counter")).toHaveTextContent("0 / 16,000");
+
+    // Pasting or setting text longer than 16,000 chars is clamped to exactly 16,000
+    fireEvent.change(input, { target: { value: "a".repeat(MAX_MESSAGE_LENGTH + 500) } });
+    expect(input.value).toHaveLength(MAX_MESSAGE_LENGTH);
+    expect(screen.getByTestId("message-char-counter")).toHaveTextContent("16,000 / 16,000");
+  });
+
+  it("silently re-authenticates once when a short-lived JWT expires with HTTP 401", async () => {
+    const user = userEvent.setup();
+    setTelegramInitData("user=%7B%22id%22%3A1%7D&auth_date=1750000000&hash=abc");
+
+    mockedApi.authenticateTelegram
+      .mockResolvedValueOnce({
+        access_token: "expired-token",
+        token_type: "bearer",
+        user: {
+          id: 1,
+          telegram_id: 100,
+          username: "zahra",
+          first_name: "Zahra",
+          default_thinking_level: "normal",
+          created_at: "2026-12-24T00:00:00Z",
+        },
+      })
+      .mockResolvedValueOnce({
+        access_token: "fresh-token",
+        token_type: "bearer",
+        user: {
+          id: 1,
+          telegram_id: 100,
+          username: "zahra",
+          first_name: "Zahra",
+          default_thinking_level: "normal",
+          created_at: "2026-12-24T00:00:00Z",
+        },
+      });
+
+    mockedApi.listConversations.mockResolvedValue([]);
+    mockedApi.createConversationAndSend
+      .mockRejectedValueOnce(new ApiError("Session has expired.", 401, false))
+      .mockResolvedValueOnce({
+        conversation: {
+          id: 30,
+          title: "After reauth",
+          thinking_level: "normal",
+          has_active_generation: true,
+          created_at: "2026-12-24T00:01:00Z",
+          updated_at: "2026-12-24T00:01:00Z",
+        },
+        user_message: {
+          id: 300,
+          conversation_id: 30,
+          role: "user",
+          content: "After reauth",
+          status: "completed",
+          error_message: null,
+          reply_to_message_id: null,
+          attempt_count: 0,
+          thinking_level_used: null,
+          created_at: "2026-12-24T00:01:00Z",
+          updated_at: "2026-12-24T00:01:00Z",
+        },
+        assistant_message: {
+          id: 301,
+          conversation_id: 30,
+          role: "assistant",
+          content: "",
+          status: "processing",
+          error_message: null,
+          reply_to_message_id: 300,
+          attempt_count: 1,
+          thinking_level_used: "normal",
+          created_at: "2026-12-24T00:01:00Z",
+          updated_at: "2026-12-24T00:01:00Z",
+        },
+      });
+
+    render(<App />);
+    expect(await screen.findByText(/Hi Zahra/i)).toBeInTheDocument();
+
+    const input = screen.getByLabelText("Message input");
+    await user.type(input, "After reauth{enter}");
+
+    await waitFor(() => {
+      expect(mockedApi.authenticateTelegram).toHaveBeenCalledTimes(2);
+      expect(mockedApi.createConversationAndSend).toHaveBeenLastCalledWith(
+        "fresh-token",
+        "After reauth",
+        "normal"
+      );
+    });
+    expect(await screen.findByText("Generating response...")).toBeInTheDocument();
   });
 });

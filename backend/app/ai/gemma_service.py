@@ -53,6 +53,8 @@ class GemmaAIService:
         retry_base_delay_seconds: float = 1.0,
         retry_max_delay_seconds: float = 8.0,
         retry_jitter_ratio: float = 0.2,
+        max_output_tokens_normal: int = 2048,
+        max_output_tokens_high: int = 4096,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         random_fn: Callable[[], float] = random.random,
     ) -> None:
@@ -65,6 +67,8 @@ class GemmaAIService:
             self.retry_base_delay_seconds, float(retry_max_delay_seconds)
         )
         self.retry_jitter_ratio = max(0.0, float(retry_jitter_ratio))
+        self.max_output_tokens_normal = max(1, int(max_output_tokens_normal))
+        self.max_output_tokens_high = max(1, int(max_output_tokens_high))
         self._sleep_fn = sleep_fn
         self._random_fn = random_fn
 
@@ -78,6 +82,13 @@ class GemmaAIService:
                 retryable=False,
             )
         return mapped
+
+    def get_max_output_tokens(self, thinking_level: str) -> int:
+        # Validate thinking_level first via the canonical map
+        self.map_thinking_level(thinking_level)
+        if thinking_level == "high":
+            return self.max_output_tokens_high
+        return self.max_output_tokens_normal
 
     @classmethod
     def _build_thinking_config(cls, types_mod: Any, thinking_level: str) -> Any:
@@ -133,6 +144,15 @@ class GemmaAIService:
                 user_message="Server AI SDK could not configure Gemma 4 thinking level.",
                 retryable=False,
             ) from exc
+
+    def _build_generate_config(self, types_mod: Any, thinking_level: str) -> Any:
+        thinking_config = self._build_thinking_config(types_mod, thinking_level)
+        max_output_tokens = self.get_max_output_tokens(thinking_level)
+        return types_mod.GenerateContentConfig(
+            system_instruction=SYSTEM_INSTRUCTION,
+            thinking_config=thinking_config,
+            max_output_tokens=max_output_tokens,
+        )
 
     def _compute_backoff_delay(self, retry_index: int) -> float:
         """Compute capped exponential backoff delay (retry_index starts at 0)."""
@@ -268,7 +288,7 @@ class GemmaAIService:
                 retryable=False,
             ) from exc
 
-        thinking_config = self._build_thinking_config(types, thinking_level)
+        config = self._build_generate_config(types, thinking_level)
 
         client = genai.Client(
             api_key=self._api_key,
@@ -276,10 +296,6 @@ class GemmaAIService:
         )
 
         contents = self._build_contents(types, turns)
-        config = types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            thinking_config=thinking_config,
-        )
 
         try:
             response = client.models.generate_content(

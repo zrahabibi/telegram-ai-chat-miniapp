@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from contextlib import asynccontextmanager
 from typing import Callable, Optional, Set
 
 from sqlalchemy.orm import Session
@@ -34,20 +35,39 @@ class GenerationManager:
         ai_service: AIClientProtocol,
         max_context_messages: int = 20,
         max_context_chars: int = 24000,
+        max_concurrent_global: int = 10,
         loop: Optional[asyncio.AbstractEventLoop] = None,
     ) -> None:
         self._session_factory = session_factory
         self._ai_service = ai_service
         self._max_context_messages = max_context_messages
         self._max_context_chars = max_context_chars
+        self._max_concurrent_global = max(0, int(max_concurrent_global))
         self._loop: Optional[asyncio.AbstractEventLoop] = loop
         self._lock = threading.Lock()
         self._tasks: Set[asyncio.Task] = set()
+        self._semaphore: Optional[asyncio.Semaphore] = None
+        self._semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
 
     def set_event_loop(self, loop: Optional[asyncio.AbstractEventLoop]) -> None:
         """Bind (or clear) the ASGI event loop used for cross-thread task scheduling."""
         with self._lock:
             self._loop = loop
+            if loop is None:
+                self._semaphore = None
+                self._semaphore_loop = None
+
+    @asynccontextmanager
+    async def _acquire_global_slot(self):
+        if self._max_concurrent_global <= 0:
+            yield
+            return
+        running_loop = asyncio.get_running_loop()
+        if self._semaphore is None or self._semaphore_loop is not running_loop:
+            self._semaphore = asyncio.Semaphore(self._max_concurrent_global)
+            self._semaphore_loop = running_loop
+        async with self._semaphore:
+            yield
 
     def _resolve_target_loop(self) -> tuple[asyncio.AbstractEventLoop, bool]:
         """
@@ -288,12 +308,13 @@ class GenerationManager:
             )
             return
 
-        # Phase 2: Call Gemma 4 asynchronously
+        # Phase 2: Call Gemma 4 asynchronously under global concurrency semaphore
         try:
-            reply_text = await self._ai_service.generate_reply(
-                turns=turns,
-                thinking_level=thinking_level,
-            )
+            async with self._acquire_global_slot():
+                reply_text = await self._ai_service.generate_reply(
+                    turns=turns,
+                    thinking_level=thinking_level,
+                )
         except asyncio.CancelledError:
             self._mark_failed(
                 conversation_id,

@@ -1,7 +1,13 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_app_settings, get_chat_service, get_current_user
+from app.api.deps import (
+    enforce_auth_rate_limit,
+    enforce_read_rate_limit,
+    enforce_write_rate_limit,
+    get_app_settings,
+    get_chat_service,
+)
 from app.core.config import Settings
 from app.core.security import (
     AuthValidationError,
@@ -22,7 +28,11 @@ from app.services.chat_service import ChatService
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
-@router.post("/telegram", response_model=AuthResponse)
+@router.post(
+    "/telegram",
+    response_model=AuthResponse,
+    dependencies=[Depends(enforce_auth_rate_limit)],
+)
 def authenticate_telegram(
     payload: TelegramAuthRequest,
     db: Session = Depends(get_db),
@@ -62,14 +72,14 @@ def authenticate_telegram(
 
 
 @router.get("/me", response_model=UserProfileResponse)
-def get_me(current_user: User = Depends(get_current_user)) -> UserProfileResponse:
+def get_me(current_user: User = Depends(enforce_read_rate_limit)) -> UserProfileResponse:
     return UserProfileResponse.model_validate(current_user)
 
 
 @router.patch("/me/thinking-level", response_model=UserProfileResponse)
 def update_default_thinking_level(
     payload: UpdateDefaultThinkingLevelRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(enforce_write_rate_limit),
     chat_service: ChatService = Depends(get_chat_service),
 ) -> UserProfileResponse:
     updated_user = chat_service.update_user_default_thinking_level(

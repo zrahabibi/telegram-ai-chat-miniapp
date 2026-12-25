@@ -10,7 +10,7 @@ import { MessageList } from "./MessageList";
 import { WelcomeState } from "./WelcomeState";
 
 export const ChatView: React.FC = () => {
-  const { token, user, updateUserDefaultThinkingLevel } = useAuth();
+  const { token, user, reauthenticate, updateUserDefaultThinkingLevel } = useAuth();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [inputValue, setInputValue] = useState("");
 
@@ -36,6 +36,7 @@ export const ChatView: React.FC = () => {
     token,
     user,
     onDefaultThinkingLevelChanged: updateUserDefaultThinkingLevel,
+    onSessionExpired: reauthenticate,
   });
 
   const handleSend = async () => {

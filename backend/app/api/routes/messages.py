@@ -1,6 +1,10 @@
 from fastapi import APIRouter, Depends, status
 
-from app.api.deps import enforce_rate_limit, get_chat_service, get_current_user
+from app.api.deps import (
+    enforce_rate_limit,
+    enforce_read_rate_limit,
+    get_chat_service,
+)
 from app.models.user import User
 from app.schemas.conversation import ConversationSummaryResponse, MessageSubmissionResponse
 from app.schemas.message import (
@@ -47,7 +51,7 @@ def send_message(
 def get_message_status(
     conversation_id: int,
     message_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(enforce_read_rate_limit),
     chat_service: ChatService = Depends(get_chat_service),
 ) -> MessageStatusResponse:
     msg, conv = chat_service.get_message_status(

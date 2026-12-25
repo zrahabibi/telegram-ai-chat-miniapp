@@ -24,12 +24,66 @@ class ChatService:
         db: Session,
         generation_manager: GenerationManager,
         stale_timeout_seconds: int = 180,
+        daily_generation_limit_per_user: int = 100,
+        max_concurrent_generations_per_user: int = 2,
+        max_concurrent_generations_global: int = 10,
+        max_manual_retries_per_message: int = 5,
     ) -> None:
         self.db = db
         self.conv_repo = ConversationRepository(db)
         self.msg_repo = MessageRepository(db)
         self.generation_manager = generation_manager
         self.stale_timeout_seconds = stale_timeout_seconds
+        self.daily_generation_limit_per_user = daily_generation_limit_per_user
+        self.max_concurrent_generations_per_user = max_concurrent_generations_per_user
+        self.max_concurrent_generations_global = max_concurrent_generations_global
+        self.max_manual_retries_per_message = max_manual_retries_per_message
+
+    def _enforce_generation_quotas(self, user: User) -> None:
+        """
+        Enforce per-user concurrency, global concurrency, and DB-backed daily quota
+        before admitting a new AI generation or manual retry.
+        """
+        recovered = self.msg_repo.recover_stale_messages(
+            self.stale_timeout_seconds,
+            user_id=user.id,
+        )
+        if recovered:
+            self.db.commit()
+
+        if self.max_concurrent_generations_per_user > 0:
+            user_active = self.msg_repo.count_active_generations_for_user(user.id)
+            if user_active >= self.max_concurrent_generations_per_user:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=(
+                        "You already have the maximum number of simultaneous responses "
+                        "generating. Please wait for one to finish."
+                    ),
+                )
+
+        if self.max_concurrent_generations_global > 0:
+            global_active = self.msg_repo.count_active_generations_global()
+            if global_active >= self.max_concurrent_generations_global:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=(
+                        "The AI service is currently handling too many simultaneous requests. "
+                        "Please try again shortly."
+                    ),
+                )
+
+        if self.daily_generation_limit_per_user > 0:
+            day_start = utc_now().replace(hour=0, minute=0, second=0, microsecond=0)
+            daily_used = self.msg_repo.count_daily_generations_for_user(
+                user_id=user.id,
+                since=day_start,
+            )
+            if daily_used >= self.daily_generation_limit_per_user:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Daily AI message limit reached. Please try again tomorrow.",
+                )
 
     def _schedule_generation_or_fail(
         self,
@@ -138,6 +192,8 @@ class ChatService:
         content: str,
         thinking_level: Optional[str] = None,
     ) -> Tuple[Conversation, Message, Message]:
+        self._enforce_generation_quotas(user)
+
         effective_level = thinking_level or user.default_thinking_level
         title = generate_conversation_title(content)
 
@@ -197,6 +253,8 @@ class ChatService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="A response is already being generated for this conversation.",
             )
+
+        self._enforce_generation_quotas(user)
 
         user_msg = self.msg_repo.create_user_message(conv.id, content)
         assistant_msg = self.msg_repo.create_assistant_message(
@@ -301,6 +359,19 @@ class ChatService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Cannot retry message without an originating user message.",
             )
+
+        # attempt_count starts at 1 for the initial generation; manual retries start from 2
+        manual_retries_used = max(0, (msg.attempt_count or 1) - 1)
+        if (
+            self.max_manual_retries_per_message > 0
+            and manual_retries_used >= self.max_manual_retries_per_message
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Maximum retry attempts reached for this response. Please send a new message.",
+            )
+
+        self._enforce_generation_quotas(user)
 
         now = utc_now()
         msg.status = MessageStatus.PROCESSING

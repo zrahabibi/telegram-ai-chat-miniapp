@@ -2,7 +2,12 @@ from typing import List
 
 from fastapi import APIRouter, Depends, status
 
-from app.api.deps import enforce_rate_limit, get_chat_service, get_current_user
+from app.api.deps import (
+    enforce_rate_limit,
+    enforce_read_rate_limit,
+    enforce_write_rate_limit,
+    get_chat_service,
+)
 from app.models.user import User
 from app.schemas.conversation import (
     ConversationDetailResponse,
@@ -30,7 +35,7 @@ def _to_summary(conv, has_active: bool) -> ConversationSummaryResponse:
 
 @router.get("", response_model=List[ConversationSummaryResponse])
 def list_conversations(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(enforce_read_rate_limit),
     chat_service: ChatService = Depends(get_chat_service),
 ) -> List[ConversationSummaryResponse]:
     items = chat_service.list_conversations(current_user)
@@ -62,7 +67,7 @@ def create_conversation_with_first_message(
 @router.get("/{conversation_id}", response_model=ConversationDetailResponse)
 def get_conversation(
     conversation_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(enforce_read_rate_limit),
     chat_service: ChatService = Depends(get_chat_service),
 ) -> ConversationDetailResponse:
     conv, messages, has_active = chat_service.get_conversation_detail(
@@ -79,7 +84,7 @@ def get_conversation(
 def update_conversation_thinking_level(
     conversation_id: int,
     payload: UpdateThinkingLevelRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(enforce_write_rate_limit),
     chat_service: ChatService = Depends(get_chat_service),
 ) -> UpdateThinkingLevelResponse:
     conv, has_active = chat_service.update_conversation_thinking_level(

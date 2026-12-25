@@ -1,5 +1,5 @@
 from functools import lru_cache
-from typing import List
+from typing import List, Optional
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -28,12 +28,14 @@ class Settings(BaseSettings):
     DEBUG: bool = False
 
     SECRET_KEY: str = DEFAULT_DEV_SECRET_KEY
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
+    # Short-lived session JWT (3 hours default; frontend re-authenticates smoothly via Telegram initData)
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 180
 
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_BOT_USERNAME: str = ""
     TELEGRAM_WEBAPP_URL: str = ""
-    TELEGRAM_INITDATA_MAX_AGE: int = 3600  # 1 hour
+    # Strict freshness window for Telegram initData (10 minutes default)
+    TELEGRAM_INITDATA_MAX_AGE: int = 600
 
     GOOGLE_API_KEY: str = ""
     GEMMA_MODEL: str = "gemma-4-26b-a4b-it"
@@ -41,6 +43,8 @@ class Settings(BaseSettings):
     AI_MAX_RETRIES: int = 3
     AI_RETRY_BASE_DELAY_SECONDS: float = 1.0
     AI_RETRY_MAX_DELAY_SECONDS: float = 8.0
+    AI_MAX_OUTPUT_TOKENS_NORMAL: int = 2048
+    AI_MAX_OUTPUT_TOKENS_HIGH: int = 4096
 
     DATABASE_URL: str = "mysql+pymysql://root:password@127.0.0.1:3306/telegram_ai_chat?charset=utf8mb4"
     TIDB_DATABASE_URL: str = ""
@@ -51,10 +55,33 @@ class Settings(BaseSettings):
     MAX_CONTEXT_MESSAGES: int = 20
     MAX_CONTEXT_CHARS: int = 24000
     GENERATION_STALE_TIMEOUT_SECONDS: int = 180
-    RATE_LIMIT_REQUESTS_PER_MINUTE: int = 30
+
+    # Gemini API usage & concurrency controls
+    RATE_LIMIT_REQUESTS_PER_MINUTE: int = 10
+    DAILY_GENERATION_LIMIT_PER_USER: int = 100
+    MAX_CONCURRENT_GENERATIONS_PER_USER: int = 2
+    MAX_CONCURRENT_GENERATIONS_GLOBAL: int = 10
+    MAX_MANUAL_RETRIES_PER_MESSAGE: int = 5
+
+    # Endpoint-specific API rate limits (per minute)
+    AUTH_RATE_LIMIT_PER_MINUTE: int = 20
+    GENERATION_IP_RATE_LIMIT_PER_MINUTE: int = 60
+    WRITE_RATE_LIMIT_PER_MINUTE: int = 30
+    READ_RATE_LIMIT_PER_MINUTE: int = 180
+
+    # HTTP request body limit: 100 KB (102,400 bytes)
+    # Fits 16,000-char messages in both raw UTF-8 (Persian ~32 KB, Emojis ~64 KB)
+    # and ASCII-escaped JSON (\uXXXX Persian ~96 KB) while blocking oversized payloads.
+    MAX_REQUEST_BODY_BYTES: int = 102400
+
+    # Reverse proxy / Render IP extraction controls
+    # None -> auto-enabled only in production when direct peer is a trusted proxy IP
+    TRUST_PROXY_HEADERS: Optional[bool] = None
+    TRUSTED_PROXY_HOPS: int = 1
+    TRUSTED_PROXY_CIDRS: str = ""
 
     @model_validator(mode="after")
-    def validate_production_security(self) -> "Settings":
+    def validate_security_and_limits(self) -> "Settings":
         env = (self.APP_ENV or "").strip().lower()
         if env in ("production", "prod"):
             secret = (self.SECRET_KEY or "").strip()
@@ -71,7 +98,29 @@ class Settings(BaseSettings):
                     "when APP_ENV is production. Generate one with: "
                     'python -c "import secrets; print(secrets.token_urlsafe(48))"'
                 )
+
+        if self.TELEGRAM_INITDATA_MAX_AGE <= 0:
+            raise ValueError("TELEGRAM_INITDATA_MAX_AGE must be a positive integer.")
+        if self.ACCESS_TOKEN_EXPIRE_MINUTES <= 0:
+            raise ValueError("ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer.")
+        if self.AI_MAX_OUTPUT_TOKENS_NORMAL <= 0 or self.AI_MAX_OUTPUT_TOKENS_HIGH <= 0:
+            raise ValueError("AI_MAX_OUTPUT_TOKENS_NORMAL and AI_MAX_OUTPUT_TOKENS_HIGH must be positive.")
+        if self.MAX_REQUEST_BODY_BYTES <= 0:
+            raise ValueError("MAX_REQUEST_BODY_BYTES must be positive.")
+        if self.TRUSTED_PROXY_HOPS <= 0:
+            raise ValueError("TRUSTED_PROXY_HOPS must be a positive integer.")
+
         return self
+
+    @property
+    def effective_trust_proxy_headers(self) -> bool:
+        if self.TRUST_PROXY_HEADERS is not None:
+            return self.TRUST_PROXY_HEADERS
+        return (self.APP_ENV or "").strip().lower() in ("production", "prod")
+
+    @property
+    def trusted_proxy_cidrs_list(self) -> List[str]:
+        return [c.strip() for c in self.TRUSTED_PROXY_CIDRS.split(",") if c.strip()]
 
     @property
     def is_tidb_enabled(self) -> bool:

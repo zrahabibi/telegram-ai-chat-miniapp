@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { MAX_MESSAGE_LENGTH } from "../features/chat/MessageInput";
 import { apiClient, ApiError } from "../services/apiClient";
 import type {
   ConversationSummary,
@@ -11,6 +12,7 @@ interface UseChatAppParams {
   token: string | null;
   user: UserProfile | null;
   onDefaultThinkingLevelChanged: (level: ThinkingLevel) => void;
+  onSessionExpired?: () => Promise<string | null>;
 }
 
 interface PendingPollTarget {
@@ -29,6 +31,7 @@ export function useChatApp({
   token,
   user,
   onDefaultThinkingLevelChanged,
+  onSessionExpired,
 }: UseChatAppParams) {
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [loadingConversations, setLoadingConversations] = useState(false);
@@ -51,7 +54,38 @@ export function useChatApp({
   const activeConversationIdRef = useRef(activeConversationId);
   activeConversationIdRef.current = activeConversationId;
 
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
+
   const selectionSeqRef = useRef(0);
+
+  /**
+   * Execute an authenticated API call. If the backend returns HTTP 401 (e.g. short-lived
+   * JWT expired), attempt a single controlled re-authentication via Telegram initData
+   * and retry the call once with the fresh token.
+   */
+  const runWithReauth = useCallback(
+    async <T,>(operation: (activeToken: string) => Promise<T>): Promise<T> => {
+      const currentToken = tokenRef.current;
+      if (!currentToken) {
+        throw new ApiError("Authentication required.", 401, false);
+      }
+
+      try {
+        return await operation(currentToken);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401 && onSessionExpired) {
+          const freshToken = await onSessionExpired();
+          if (freshToken) {
+            tokenRef.current = freshToken;
+            return await operation(freshToken);
+          }
+        }
+        throw err;
+      }
+    },
+    [onSessionExpired]
+  );
 
   useEffect(() => {
     if (user?.default_thinking_level) {
@@ -59,13 +93,14 @@ export function useChatApp({
     }
   }, [user?.default_thinking_level]);
 
-  // Initial load of conversation list
+  // Initial load of conversation list (only on first token availability / user change)
+  const hasLoadedInitialRef = useRef(false);
   const loadConversations = useCallback(async () => {
-    if (!token) return;
+    if (!tokenRef.current) return;
     setLoadingConversations(true);
     setErrorBanner(null);
     try {
-      const list = await apiClient.listConversations(token);
+      const list = await runWithReauth((t) => apiClient.listConversations(t));
       setConversations(sortByRecent(list));
     } catch (err) {
       setErrorBanner(
@@ -74,22 +109,31 @@ export function useChatApp({
     } finally {
       setLoadingConversations(false);
     }
-  }, [token]);
+  }, [runWithReauth]);
 
   useEffect(() => {
-    void loadConversations();
-  }, [loadConversations]);
+    if (!token) {
+      hasLoadedInitialRef.current = false;
+      return;
+    }
+    if (!hasLoadedInitialRef.current) {
+      hasLoadedInitialRef.current = true;
+      void loadConversations();
+    }
+  }, [token, loadConversations]);
 
   // Open an existing conversation and register polling if it has an active generation
   const selectConversation = useCallback(
     async (conversationId: number) => {
-      if (!token) return;
+      if (!tokenRef.current) return;
       const requestSeq = ++selectionSeqRef.current;
       setActiveConversationId(conversationId);
       setErrorBanner(null);
       setLoadingMessages(true);
       try {
-        const detail = await apiClient.getConversation(token, conversationId);
+        const detail = await runWithReauth((t) =>
+          apiClient.getConversation(t, conversationId)
+        );
         setMessagesByConversation((prev) => ({
           ...prev,
           [conversationId]: detail.messages,
@@ -130,7 +174,7 @@ export function useChatApp({
         }
       }
     },
-    [token]
+    [runWithReauth]
   );
 
   const startNewChat = useCallback(() => {
@@ -154,10 +198,8 @@ export function useChatApp({
       await Promise.all(
         targets.map(async (target) => {
           try {
-            const res = await apiClient.getMessageStatus(
-              token,
-              target.conversationId,
-              target.messageId
+            const res = await runWithReauth((t) =>
+              apiClient.getMessageStatus(t, target.conversationId, target.messageId)
             );
             if (cancelled) return;
 
@@ -194,8 +236,16 @@ export function useChatApp({
                 return copy;
               });
             }
-          } catch {
-            // Keep polling on transient network blips
+          } catch (err) {
+            // Stop polling on terminal auth/not-found errors to prevent infinite loops
+            if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
+              setPollTargets((prev) => {
+                if (!(target.conversationId in prev)) return prev;
+                const copy = { ...prev };
+                delete copy[target.conversationId];
+                return copy;
+              });
+            }
           }
         })
       );
@@ -209,7 +259,7 @@ export function useChatApp({
       cancelled = true;
       window.clearInterval(intervalId);
     };
-  }, [token, Object.keys(pollTargets).sort().join(",")]);
+  }, [token, runWithReauth, Object.keys(pollTargets).sort().join(",")]);
 
   const activeConversation = useMemo(
     () => conversations.find((c) => c.id === activeConversationId) ?? null,
@@ -234,14 +284,14 @@ export function useChatApp({
 
   const changeThinkingLevel = useCallback(
     async (level: ThinkingLevel) => {
-      if (!token) return;
+      if (!tokenRef.current) return;
       setErrorBanner(null);
 
       if (activeConversationId === null) {
         setDraftThinkingLevel(level);
         onDefaultThinkingLevelChanged(level);
         try {
-          await apiClient.updateDefaultThinkingLevel(token, level);
+          await runWithReauth((t) => apiClient.updateDefaultThinkingLevel(t, level));
         } catch (err) {
           setErrorBanner(
             err instanceof ApiError ? err.message : "Failed to save thinking level."
@@ -251,10 +301,8 @@ export function useChatApp({
       }
 
       try {
-        const res = await apiClient.updateConversationThinkingLevel(
-          token,
-          activeConversationId,
-          level
+        const res = await runWithReauth((t) =>
+          apiClient.updateConversationThinkingLevel(t, activeConversationId, level)
         );
         setConversations((prev) =>
           prev.map((c) => (c.id === res.conversation.id ? res.conversation : c))
@@ -266,26 +314,30 @@ export function useChatApp({
         );
       }
     },
-    [token, activeConversationId, onDefaultThinkingLevelChanged]
+    [activeConversationId, onDefaultThinkingLevelChanged, runWithReauth]
   );
 
   const sendMessage = useCallback(
     async (rawText: string): Promise<boolean> => {
       const content = rawText.trim();
-      if (!token || !content || isSending) return false;
+      if (!tokenRef.current || !content || isSending) return false;
+
+      if (rawText.length > MAX_MESSAGE_LENGTH || content.length > MAX_MESSAGE_LENGTH) {
+        setErrorBanner(
+          `Message exceeds the maximum length of ${MAX_MESSAGE_LENGTH.toLocaleString()} characters.`
+        );
+        return false;
+      }
 
       const originConversationId = activeConversationId;
       setIsSending(true);
       setErrorBanner(null);
       try {
-        const response =
+        const response = await runWithReauth((t) =>
           originConversationId === null
-            ? await apiClient.createConversationAndSend(
-                token,
-                content,
-                draftThinkingLevel
-              )
-            : await apiClient.sendMessage(token, originConversationId, content);
+            ? apiClient.createConversationAndSend(t, content, draftThinkingLevel)
+            : apiClient.sendMessage(t, originConversationId, content)
+        );
 
         const conv = response.conversation;
         if (activeConversationIdRef.current === originConversationId) {
@@ -319,17 +371,19 @@ export function useChatApp({
         setIsSending(false);
       }
     },
-    [token, activeConversationId, draftThinkingLevel, isSending]
+    [activeConversationId, draftThinkingLevel, isSending, runWithReauth]
   );
 
   const retryMessage = useCallback(
     async (messageId: number) => {
-      if (!token || activeConversationId === null) return;
+      if (!tokenRef.current || activeConversationId === null) return;
       const targetConversationId = activeConversationId;
       setRetryingMessageId(messageId);
       setErrorBanner(null);
       try {
-        const res = await apiClient.retryMessage(token, targetConversationId, messageId);
+        const res = await runWithReauth((t) =>
+          apiClient.retryMessage(t, targetConversationId, messageId)
+        );
         const updatedMsg = res.message;
         setMessagesByConversation((prev) => ({
           ...prev,
@@ -365,7 +419,7 @@ export function useChatApp({
         setRetryingMessageId(null);
       }
     },
-    [token, activeConversationId]
+    [activeConversationId, runWithReauth]
   );
 
   return {
